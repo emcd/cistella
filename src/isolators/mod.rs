@@ -14,4 +14,5 @@ pub mod podman;
 pub(crate) mod podman_await;
 pub mod quadlet;
 pub mod quadlet_gc;
+pub mod quadlet_gc_scope;
 pub mod wire;

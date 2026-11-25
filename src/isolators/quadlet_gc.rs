@@ -11,6 +11,13 @@ use crate::isolators::quadlet::{
     container_exists, quadlet_dir, query_unit_props, systemd_user_available,
     teardown_inner_with_parent,
 };
+use crate::isolators::quadlet_gc_scope::{
+    GC_SCOPE_ENV, LabelObservation, ScopedDecision, ScopedRm,
+    decide_scoped_teardown, failed_scoped_removal_withholds_sweeps,
+    quadlet_unit_candidates, read_unit_label, reinspect_container, run_rm,
+    scope_allows, scope_from_env, scope_permits_reap, show_evidence_complete,
+    unresolved_live_possible,
+};
 use crate::lock::LockGuard;
 use crate::operation_log;
 use crate::registry::unit_file_label;
@@ -261,29 +268,30 @@ fn gc_exited_locked_inner(
 ) -> Result<GcResult> {
     let mut reaped = Vec::new();
     let systemd = systemd_user_available();
-    // Enumerate candidates from both sources: unit files + podman ps
+    // Fixture isolation: a scoped run never observes other
+    // sessions' candidates at any phase. Unset means the legacy
+    // suite-wide scan; an explicit empty or unreadable value
+    // matches nothing rather than widening.
+    let scope = scope_from_env(std::env::var_os(GC_SCOPE_ENV).as_deref());
+    // Enumerate candidates from both sources: unit files + podman ps.
+    // Directory or entry read errors are tracked, not swallowed:
+    // under scope they withhold dependent sweeps (below) instead
+    // of letting an incomplete enumeration read as absence.
     let mut candidates = ps_candidate_names(op, "podman")?;
-    // From Quadlet unit directory (orphaned files invisible to ps due to --rm)
-    if let Some(dir) = quadlet_dir()
-        && let Ok(entries) = std::fs::read_dir(&dir)
-    {
-        for e in entries.flatten() {
-            let fname = e.file_name().to_string_lossy().to_string();
-            if fname.starts_with("cistella-") && fname.ends_with(".container")
-            {
-                let cname = fname.trim_end_matches(".container").to_string();
-                candidates.insert(cname);
-            }
-        }
-    }
+    let (unit_candidates, unit_dir_incomplete) =
+        quadlet_unit_candidates(quadlet_dir().as_deref());
+    candidates.extend(unit_candidates);
     // Phase 1: classify every candidate before mutating anything. Any
     // inspect/exists failure aborts here with zero teardowns, so "fail
     // closed on any inspect error" holds regardless of HashSet order.
-    // Each entry is (container name, session id, reap-as-orphan-unit). The
-    // session id comes from the SAME inspect call as the status (plus the
-    // unit file for absent containers): no second inspect whose failure
-    // could be silently swallowed.
-    let mut to_reap: Vec<(String, String, bool)> = Vec::new();
+    // Each entry is (container name, session id, reap-as-orphan-unit,
+    // classify-time container id). The session id and the immutable
+    // container id come from the SAME inspect call as the status
+    // (plus the unit file for absent containers): no second
+    // inspect whose failure could be silently swallowed, and the
+    // scoped rm binds to this classified id rather than any
+    // newly resolved one.
+    let mut to_reap: Vec<(String, String, bool, Option<String>)> = Vec::new();
     // Session ids of units still present after this run (running
     // or otherwise not selected): tmpdir-orphan eligibility skips
     // them. A failed unit scan aborts the whole gc before any
@@ -291,9 +299,20 @@ fn gc_exited_locked_inner(
     // absence — failed scan is not "no unit".
     let mut live_sessions: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    // Unresolved candidates: liveness knowledge is incomplete,
+    // and the missing id could belong to a live session the
+    // sweeps below would then treat as absence. Same for
+    // incomplete directory or manager evidence: never default
+    // the unknown to reapable or sweepable under scope.
+    let mut unresolved_present = false;
+    // Incomplete directory or manager evidence: never default
+    // the unknown to reapable or sweepable under scope. Seeded
+    // from enumeration; the classify loop and phase 2 add more.
+    let mut evidence_incomplete = unit_dir_incomplete;
     let mut ordered: Vec<String> = candidates.into_iter().collect();
     ordered.sort();
     for name in ordered {
+        let mut unit_file_present = false;
         // Absence primitive is `podman container exists`: exit 0 present,
         // exit 1 absent, anything else a typed error that reaps nothing.
         // A failed `inspect` alone must never read as absence (fail closed).
@@ -301,7 +320,7 @@ fn gc_exited_locked_inner(
             .args([
                 "inspect",
                 "--format",
-                "{{.State.Status}} {{index .Config.Labels \"cistella.id\"}}",
+                "{{.Id}} {{.State.Status}} {{index .Config.Labels \"cistella.id\"}}",
                 &name,
             ])
             .output();
@@ -313,21 +332,29 @@ fn gc_exited_locked_inner(
             Ok(o) => (None, String::from_utf8_lossy(&o.stderr).to_string()),
             Err(e) => (None, e.to_string()),
         };
-        // Status and id ride one call: `<status> <id>`, with `<no value>`
-        // (whitespace-split) when the container carries no `cistella.id`
-        // label. Minted ids never contain whitespace, so parts[1] alone is
-        // exact; anything starting with `<` is podman's missing marker.
-        let (status, mut sid) = match inspected.as_deref() {
+        // Status, session id, and immutable container id ride one
+        // call: `<id> <status> <sid>`, with `<no value>` markers
+        // (whitespace-split) where podman has nothing to report.
+        // Minted ids never contain whitespace and container ids
+        // never do, so fixed positions are exact; anything
+        // starting with `<` is podman's missing marker. The
+        // classified id is bound at the mutation below — never a
+        // newly resolved one.
+        let (status, mut sid, cid) = match inspected.as_deref() {
             Some(out) => {
                 let parts: Vec<&str> = out.split_whitespace().collect();
-                let status = parts.first().unwrap_or(&"").to_string();
-                let sid = match parts.get(1) {
+                let cid = match parts.first() {
                     Some(id) if !id.starts_with('<') => id.to_string(),
                     _ => String::new(),
                 };
-                (Some(status), sid)
+                let status = parts.get(1).unwrap_or(&"").to_string();
+                let sid = match parts.get(2) {
+                    Some(id) if !id.starts_with('<') => id.to_string(),
+                    _ => String::new(),
+                };
+                (Some(status), sid, cid)
             },
-            None => (None, String::new()),
+            None => (None, String::new(), String::new()),
         };
         // Reads for this candidate: the present-container path never
         // queries the unit; the absent-container path reads the unit
@@ -349,7 +376,29 @@ fn gc_exited_locked_inner(
                         // source for `--rm`'d orphans.
                         if let Some(dir) = quadlet_dir() {
                             let path = dir.join(format!("{name}.container"));
-                            if path.exists() {
+                            // Legacy presence shape (follow-links; all
+                            // errors read as absent) drives
+                            // classification exactly as before.
+                            let present = path.exists();
+                            if scope.is_some() {
+                                // A lookup error is not positive
+                                // absence even so: distinguish it for
+                                // the scoped evidence gate.
+                                match std::fs::symlink_metadata(&path) {
+                                    Ok(_) => {},
+                                    Err(error)
+                                        if error.kind()
+                                            == std::io::ErrorKind::NotFound =>
+                                    {
+                                    },
+                                    Err(_) => {
+                                        evidence_incomplete = true;
+                                        continue;
+                                    },
+                                }
+                            }
+                            if present {
+                                unit_file_present = true;
                                 if sid.is_empty() {
                                     sid = unit_file_label(&path, LABEL_ID)
                                         .ok()
@@ -398,6 +447,32 @@ fn gc_exited_locked_inner(
             unit_props.as_ref(),
             &sid,
         );
+        // Incomplete manager evidence must never default to
+        // reapable state: a failed or partial `show` leaves the
+        // map without LoadState even though the unit file exists.
+        // Scoped runs refuse the candidate outright and withhold
+        // dependent sweeps; unscoped runs keep legacy behavior.
+        if scope.is_some()
+            && !show_evidence_complete(unit_file_present, systemd, &unit_props)
+        {
+            evidence_incomplete = true;
+            continue;
+        }
+        // Scoped runs skip demonstrably foreign candidates: a
+        // resolved session id outside the scope gets no classify
+        // record, no reap, no live-set entry. Uncertain identity
+        // (empty sid) keeps the legacy fail-closed path below, so
+        // an uninspectable present container still aborts the scan
+        // instead of vanishing silently.
+        if !sid.is_empty() && !scope_allows(&scope, &sid) {
+            continue;
+        }
+        // Unresolved candidates leave liveness knowledge
+        // incomplete; the dependent sweeps must not treat that
+        // absence as death.
+        if unresolved_live_possible(&classification) {
+            unresolved_present = true;
+        }
         if classification.abort == Some(AbortKind::FailClosed) {
             // Present but uninspectable: a real invocation failure,
             // not Quadlet `--rm` absence. Fail closed, with the
@@ -421,12 +496,29 @@ fn gc_exited_locked_inner(
                 "podman inspect {name} failed while container exists: {inspect_err}"
             )));
         }
-        if classification.is_exited_container || classification.is_orphan_unit
-        {
+        // Scoped mutation requires positive identity membership:
+        // the classification selects reaping AND the session is
+        // resolved inside the scope. Uncertain identities keep
+        // their legacy record below but never reach teardown, so
+        // an exited container without a label, or an orphan unit
+        // with an unreadable id, stays put under scope — and the
+        // dependent sweeps never treat that unresolved state as
+        // absence through the live set (only resolved sessions
+        // enter it, in both modes).
+        if scope_permits_reap(&scope, &sid, &classification) {
             to_reap.push((
                 name.clone(),
                 sid.clone(),
                 classification.is_orphan_unit,
+                // Absent containers carry no id; present ones
+                // carry the classified immutable id forward so
+                // the scoped rm binds to it, never to a newly
+                // resolved one.
+                if cid.is_empty() {
+                    None
+                } else {
+                    Some(cid.clone())
+                },
             ));
         } else if !sid.is_empty() {
             live_sessions.insert(sid.clone());
@@ -453,14 +545,75 @@ fn gc_exited_locked_inner(
     // The gc operation id, borrowed for the child teardown's
     // parent link. Recomputed per iteration because `op` moves
     // across the scoped call boundary below.
-    for (name, sid, is_orphan_unit) in to_reap {
+    for (name, sid, is_orphan_unit, classified_id) in to_reap {
+        // Scoped runs verify the full target state before ANY
+        // side effect: the unit surface must name the session,
+        // and a fresh container re-inspection must match the
+        // classified absence or full id, still exited and
+        // labeled. A newly resolved id is never substituted;
+        // anything unclear withholds teardown and rm alike
+        // (with a scan note) and dependent sweeps downstream.
+        // Unscoped runs keep exact legacy behavior. The
+        // creation lock is the existing mutual exclusion; this
+        // check is consistency, not a sandbox.
+        let scoped_rm = if scope.is_some() {
+            let unit = match quadlet_dir() {
+                Some(dir) => read_unit_label(&dir, &name),
+                None => LabelObservation::Unresolved,
+            };
+            let fresh = reinspect_container(&name);
+            match decide_scoped_teardown(
+                &sid,
+                is_orphan_unit,
+                classified_id.as_deref(),
+                unit,
+                &fresh,
+            ) {
+                ScopedDecision::Proceed(rm) => Some(rm),
+                ScopedDecision::Withhold => {
+                    operation_log::record_gc_scan(
+                        op,
+                        "withheld-teardown-identity",
+                        &format!(
+                            "{name} identity unreadable or changed before teardown"
+                        ),
+                    );
+                    evidence_incomplete = true;
+                    continue;
+                },
+            }
+        } else {
+            None
+        };
         if systemd {
             let parent = op.as_ref().map(|op| op.id().to_string());
             teardown_inner_with_parent(&name, &sid, parent.as_deref())?;
         }
-        // Try podman rm for stray non-systemd containers; for Quadlet orphans there is no container so this is no-op.
-        let rm = Command::new("podman").args(["rm", "-f", &name]).output();
-        let rm_ok = matches!(&rm, Ok(output) if output.status.success());
+        // The container removal binds the destructive command to
+        // the verified selection: absent targets need no rm,
+        // present targets go by immutable id only. Unscoped
+        // runs keep `rm -f` by name exactly as before.
+        let (rm_ok, rm_stderr) = match &scoped_rm {
+            Some(ScopedRm::SkipAbsent) => {
+                (false, "skipped: container absent at teardown".to_string())
+            },
+            Some(ScopedRm::ById(id)) => run_rm(id),
+            None => run_rm(&name),
+        };
+        // A failed scoped `ById` removal proves nothing about
+        // the container, so the dependent sweeps withhold rather
+        // than reading its absence as death. Skip-absent and
+        // legacy unset outcomes never withhold here.
+        if failed_scoped_removal_withholds_sweeps(scoped_rm.as_ref(), rm_ok) {
+            operation_log::record_gc_scan(
+                op,
+                "withheld-rm-unconfirmed",
+                &format!(
+                    "{name} scoped removal unconfirmed; dependent sweeps withheld"
+                ),
+            );
+            evidence_incomplete = true;
+        }
         if rm_ok || is_orphan_unit {
             reaped.push(name.clone());
         }
@@ -470,26 +623,62 @@ fn gc_exited_locked_inner(
             &sid,
             is_orphan_unit,
             rm_ok,
-            &rm.map(|output| {
-                String::from_utf8_lossy(&output.stderr).to_string()
-            })
-            .unwrap_or_default(),
+            &rm_stderr,
         );
     }
     // Phase 3: tmpdir orphans attributable to dead sessions. Unit
     // teardowns above converged (any failure propagated instead),
     // so sessions absent from the live set are dead — orphans with
-    // live leases or live guest groups still skip inside.
-    let tmpdir_reaped = crate::cleanup::reap_tmpdir_orphans(&live_sessions);
+    // live leases or live guest groups still skip inside. Under
+    // scope only the run's own sessions are eligible; anything
+    // else stays for its owner. When liveness knowledge is
+    // incomplete — unresolved identities, incomplete
+    // directory/manager evidence, or a mutation withheld on
+    // changed identity — the sweeps stand down outright instead
+    // of reading that absence as death (unit reaps above already
+    // required positive identity, so they are unaffected).
+    let sweeps_permitted =
+        scope.is_none() || !(unresolved_present || evidence_incomplete);
+    if !sweeps_permitted {
+        let mut reasons = Vec::new();
+        if unresolved_present {
+            reasons.push("unresolved session identity");
+        }
+        if evidence_incomplete {
+            reasons.push("incomplete directory/manager evidence");
+        }
+        operation_log::record_gc_scan(
+            op,
+            "withheld-uncertain-evidence",
+            &format!("dependent sweeps withheld: {}", reasons.join(", ")),
+        );
+    }
+    let tmpdir_reaped = if sweeps_permitted {
+        crate::cleanup::reap_tmpdir_orphans_scoped(
+            &live_sessions,
+            scope.as_ref(),
+        )
+    } else {
+        Vec::new()
+    };
     operation_log::record_gc_phase(op, "tmpdir", &tmpdir_reaped);
     reaped.extend(tmpdir_reaped);
     // Phase 3b: attestation orphans (sessions with no live unit:
-    // crashed conducts, pre-teardown kills). Same live-set gate;
-    // reaped names report alongside containers.
-    let attestation_reaped = crate::attestation::reap_orphans(
-        &crate::lock::runtime_base(),
-        &live_sessions,
-    );
+    // crashed conducts, pre-teardown kills). Same live-set gate,
+    // additionally scope-bound like the tmpdir sweep — and
+    // likewise withheld on unresolved liveness, so an allowed
+    // live session's attestation is never deleted for missing
+    // from the incomplete set. Reaped names report alongside
+    // containers.
+    let attestation_reaped = if sweeps_permitted {
+        crate::attestation::reap_orphans_scoped(
+            &crate::lock::runtime_base(),
+            &live_sessions,
+            scope.as_ref(),
+        )
+    } else {
+        Vec::new()
+    };
     operation_log::record_gc_phase(op, "attestation", &attestation_reaped);
     reaped.extend(attestation_reaped);
     Ok(GcResult { reaped })
