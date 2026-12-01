@@ -41,7 +41,17 @@ fn run_gc_isolated(
     if let Some(root) = state_home {
         cmd.env("XDG_STATE_HOME", root);
     }
-    run_bounded(cmd, RUN_CISTELLA_TIMEOUT).expect("spawn gc")
+    let out = run_bounded(cmd, RUN_CISTELLA_TIMEOUT).expect("spawn gc");
+    // Bounded child-stream retention: the runner captures test
+    // output and shows it on failure, so a later receipt-assert
+    // red still carries the gc's own streams. Exit-0 assertion
+    // failures keep their evidence instead of discarding it —
+    // without this, a silent log-open skip is unrecoverable
+    // post-hoc (no op, no streams, exit 0).
+    eprintln!("gc status: {}", out.status);
+    eprintln!("gc stdout: {}", label_partial(&out.stdout));
+    eprintln!("gc stderr: {}", label_partial(&out.stderr));
+    out
 }
 
 /// Asserts no gc operation log classifies this session as a
