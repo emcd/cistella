@@ -84,7 +84,8 @@ pub fn quadlet_unit_candidates(
 ) -> (std::collections::HashSet<String>, bool) {
     let mut names = std::collections::HashSet::new();
     let Some(dir) = dir else {
-        return (names, false);
+        // No root to enumerate: not positive absence.
+        return (names, true);
     };
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -110,8 +111,11 @@ pub fn quadlet_unit_candidates(
 /// Whether a unit-properties query left manager evidence
 /// complete: no unit file or no manager means nothing was
 /// attempted (complete by vacuity); otherwise the map must
-/// carry LoadState, or the classification defaults below would
-/// invent state. Pure for unit tests.
+/// carry an explicit not-found LoadState or adequate observed
+/// state (LoadState plus ActiveState). A partial reply must
+/// never fall through to the classification defaults, which
+/// would read a missing ActiveState as inactive. Pure for unit
+/// tests.
 #[must_use]
 pub fn show_evidence_complete(
     unit_file_present: bool,
@@ -121,9 +125,14 @@ pub fn show_evidence_complete(
     if !unit_file_present || !systemd_managed {
         return true;
     }
-    props
-        .as_ref()
-        .is_some_and(|map| map.contains_key("LoadState"))
+    match props.as_ref() {
+        None => false,
+        Some(map) => match map.get("LoadState").map(String::as_str) {
+            Some("not-found") => true,
+            Some(_) => map.contains_key("ActiveState"),
+            None => false,
+        },
+    }
 }
 /// Whether a classified candidate may proceed to teardown
 /// under scope: the classification must select reaping AND, for
@@ -146,51 +155,73 @@ pub fn scope_permits_reap(
     scope_allows(scope, sid)
 }
 
-/// Whether the mutation targets still carry the classified
-/// identity: every PRESENT identity surface must name the
-/// classified session. Absent surfaces impose nothing (the
-/// teardown tolerates absence); a present label naming another
-/// session — a same-name replacement that arrived between
-/// classify and mutate — withholds the mutation instead of
-/// acting by mutable name. Pure over injected observations so
-/// unit tests pin it without a backend.
+/// What a mutation-time identity re-read observed on one
+/// surface: confirmed absence imposes nothing (the teardown
+/// tolerates absence); anything else must name the classified
+/// session, or the mutation withholds. Present-but-unreadable
+/// and present-without-label are unresolved, never verified
+/// absence — the readers below must not normalize them away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LabelObservation {
+    /// Target gone (no file, no such container).
+    Absent,
+    /// Target present but identity unreadable or unlabeled.
+    Unresolved,
+    /// Target present with this session label.
+    Labeled(String),
+}
+
+/// Whether both mutation surfaces are compatible with the
+/// classified session: confirmed absence imposes nothing (the
+/// teardown tolerates absence); anything present must match.
+/// Unresolved or conflicting evidence withholds the mutation —
+/// and, via the caller, the dependent sweeps — instead of
+/// acting by mutable name. Pure over the observations so unit
+/// tests pin the observation-to-decision path, not just option
+/// pairs.
 #[must_use]
-pub fn mutation_identity_compatible(
+pub fn mutation_identity_verified(
     sid: &str,
-    unit_label: Option<&str>,
-    container_label: Option<&str>,
+    unit: LabelObservation,
+    container: LabelObservation,
 ) -> bool {
-    if let Some(label) = unit_label
-        && label != sid
-    {
-        return false;
+    fn compatible(sid: &str, observed: &LabelObservation) -> bool {
+        match observed {
+            LabelObservation::Absent => true,
+            LabelObservation::Unresolved => false,
+            LabelObservation::Labeled(label) => label == sid,
+        }
     }
-    if let Some(label) = container_label
-        && label != sid
-    {
-        return false;
-    }
-    true
+    compatible(sid, &unit) && compatible(sid, &container)
 }
 
 /// Re-reads the unit file's session label for a mutation
-/// target: `None` when the file is absent, unreadable, or
-/// carries no id label (no constraint either way — absence is
-/// handled by the teardown itself).
-fn current_unit_label(name: &str) -> Option<String> {
-    let dir = quadlet_dir()?;
+/// target: `Absent` when the file is missing, `Unresolved`
+/// when it is unreadable or carries no id label (never
+/// normalized to absence), `Labeled` with the read value
+/// otherwise.
+fn current_unit_label(name: &str) -> LabelObservation {
+    use LabelObservation::{Absent, Labeled, Unresolved};
+    let Some(dir) = quadlet_dir() else {
+        return Absent;
+    };
     let path = dir.join(format!("{name}.container"));
-    if !path.exists() {
-        return None;
+    match unit_file_label(&path, LABEL_ID) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Absent,
+        Err(_) => Unresolved,
+        Ok(None) => Unresolved,
+        Ok(Some(label)) if label.is_empty() => Unresolved,
+        Ok(Some(label)) => Labeled(label),
     }
-    unit_file_label(&path, LABEL_ID).ok().flatten()
 }
 
 /// Re-reads the live container's session label for a mutation
-/// target: `None` when the container is absent, uninspectable,
-/// or unlabeled.
-fn current_container_label(name: &str) -> Option<String> {
-    let out = Command::new("podman")
+/// target: `Absent` on no-such-object, `Unresolved` when
+/// inspect itself is unclear, `Labeled` with the read value
+/// otherwise.
+fn current_container_label(name: &str) -> LabelObservation {
+    use LabelObservation::{Absent, Labeled, Unresolved};
+    let out = match Command::new("podman")
         .args([
             "inspect",
             "--format",
@@ -198,15 +229,22 @@ fn current_container_label(name: &str) -> Option<String> {
             name,
         ])
         .output()
-        .ok()?;
+    {
+        Ok(out) => out,
+        Err(_) => return Unresolved,
+    };
     if !out.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("no such object") {
+            return Absent;
+        }
+        return Unresolved;
     }
     let label = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if label.is_empty() || label.starts_with('<') {
-        None
+        Unresolved
     } else {
-        Some(label)
+        Labeled(label)
     }
 }
 
@@ -564,22 +602,40 @@ fn gc_exited_locked_inner(
                         // Expected absence under Quadlet --rm: a unit file behind
                         // it means orphan candidacy. The session id comes from
                         // the unit file (pure fs read, no podman): the only
-                        // source for `--rm`'d orphans.
+                        // source for `--rm`'d orphans. A lookup error is
+                        // not positive absence: scoped runs refuse the
+                        // candidate and withhold sweeps, unscoped runs
+                        // keep the legacy absent reading.
                         if let Some(dir) = quadlet_dir() {
                             let path = dir.join(format!("{name}.container"));
-                            if path.exists() {
-                                unit_file_present = true;
-                                if sid.is_empty() {
-                                    sid = unit_file_label(&path, LABEL_ID)
-                                        .ok()
-                                        .flatten()
-                                        .unwrap_or_default();
-                                }
-                                if systemd {
-                                    let service = format!("{name}.service");
-                                    unit_props =
-                                        Some(query_unit_props(&service));
-                                }
+                            match std::fs::symlink_metadata(&path) {
+                                Err(error)
+                                    if error.kind()
+                                        == std::io::ErrorKind::NotFound =>
+                                {
+                                    // Positive absence: no unit file.
+                                },
+                                Err(_) => {
+                                    if scope.is_some() {
+                                        evidence_incomplete = true;
+                                        continue;
+                                    }
+                                },
+                                Ok(_) => {
+                                    unit_file_present = true;
+                                    if sid.is_empty() {
+                                        sid = unit_file_label(&path, LABEL_ID)
+                                            .ok()
+                                            .flatten()
+                                            .unwrap_or_default();
+                                    }
+                                    if systemd {
+                                        let service =
+                                            format!("{name}.service");
+                                        unit_props =
+                                            Some(query_unit_props(&service));
+                                    }
+                                },
                             }
                         }
                     }
@@ -707,22 +763,29 @@ fn gc_exited_locked_inner(
     // parent link. Recomputed per iteration because `op` moves
     // across the scoped call boundary below.
     for (name, sid, is_orphan_unit) in to_reap {
-        // Mutation-time identity: re-resolve both surfaces and
-        // require compatibility with the classified session. A
-        // same-name replacement that arrived between classify and
-        // mutate withholds the mutation instead of acting by
-        // mutable name — unit teardown and container removal
-        // alike. The creation lock is the existing mutual
-        // exclusion; this check is consistency, not a sandbox.
-        if !mutation_identity_compatible(
-            &sid,
-            current_unit_label(&name).as_deref(),
-            current_container_label(&name).as_deref(),
-        ) {
+        // Mutation-time identity, scoped runs only (legacy
+        // unscoped runs keep exact legacy behavior): re-resolve
+        // both surfaces and require compatibility with the
+        // classified session. A same-name replacement that
+        // arrived between classify and mutate — or an
+        // unreadable surface — withholds the mutation instead
+        // of acting by mutable name, for the unit teardown and
+        // the container removal alike. The creation lock is the
+        // existing mutual exclusion; this check is consistency,
+        // not a sandbox.
+        if scope.is_some()
+            && !mutation_identity_verified(
+                &sid,
+                current_unit_label(&name),
+                current_container_label(&name),
+            )
+        {
             operation_log::record_gc_scan(
                 op,
                 "withheld-identity-changed",
-                &format!("{name} identity changed before teardown"),
+                &format!(
+                    "{name} identity unreadable or changed before teardown"
+                ),
             );
             evidence_incomplete = true;
             continue;

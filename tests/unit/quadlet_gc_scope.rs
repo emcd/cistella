@@ -239,9 +239,19 @@ fn incomplete_show_never_defaults_to_reapable() {
     let mut full = HashMap::new();
     full.insert("LoadState".to_string(), "inactive".to_string());
     full.insert("ActiveState".to_string(), "inactive".to_string());
-    // File plus manager plus LoadState: evidence complete.
+    // Loaded plus active: adequate observed state.
     assert!(show_evidence_complete(true, true, &Some(full)));
-    // Failed or partial show despite the unit file: incomplete.
+    // Explicit not-found is adequate on its own: absence proof
+    // needs no ActiveState.
+    let mut gone = HashMap::new();
+    gone.insert("LoadState".to_string(), "not-found".to_string());
+    assert!(show_evidence_complete(true, true, &Some(gone)));
+    // Loaded without ActiveState would default to inactive and
+    // reap: incomplete, never assumed.
+    let mut partial = HashMap::new();
+    partial.insert("LoadState".to_string(), "loaded".to_string());
+    assert!(!show_evidence_complete(true, true, &Some(partial)));
+    // Failed or empty show despite the unit file: incomplete.
     assert!(!show_evidence_complete(true, true, &Some(HashMap::new())));
     assert!(!show_evidence_complete(true, true, &None));
     // Nothing attempted: complete by vacuity.
@@ -259,6 +269,10 @@ fn incomplete_enumeration_marks_evidence() {
     ));
     assert!(names.is_empty());
     assert!(incomplete, "missing dir must flag incomplete");
+    // Unresolvable root cannot enumerate at all: incomplete.
+    let (names, incomplete) = quadlet_unit_candidates(None);
+    assert!(names.is_empty());
+    assert!(incomplete, "unresolvable root must flag incomplete");
     // Populated root: cistella units listed, others skipped,
     // evidence complete.
     let dir = tempfile::tempdir().expect("tmpdir");
@@ -276,29 +290,35 @@ fn incomplete_enumeration_marks_evidence() {
 
 #[test]
 fn mutation_requires_compatible_identity() {
-    use cistella::isolators::quadlet_gc::mutation_identity_compatible;
+    use LabelObservation::{Absent, Labeled, Unresolved};
+    use cistella::isolators::quadlet_gc::{
+        LabelObservation, mutation_identity_verified,
+    };
+    let labeled = |s: &str| Labeled(s.to_string());
     // Matching surfaces proceed.
-    assert!(mutation_identity_compatible("aaa", Some("aaa"), None));
-    assert!(mutation_identity_compatible("aaa", None, Some("aaa")));
-    assert!(mutation_identity_compatible(
+    assert!(mutation_identity_verified("aaa", labeled("aaa"), Absent));
+    assert!(mutation_identity_verified("aaa", Absent, labeled("aaa")));
+    assert!(mutation_identity_verified(
         "aaa",
-        Some("aaa"),
-        Some("aaa")
+        labeled("aaa"),
+        labeled("aaa")
     ));
-    // Benign same-name mismatch: unit file names another
-    // session than the classified one — withhold, do not reap.
-    assert!(!mutation_identity_compatible("aaa", Some("bbb"), None));
-    assert!(!mutation_identity_compatible("aaa", None, Some("bbb")));
-    assert!(!mutation_identity_compatible(
+    // Benign same-name mismatch: another session under this
+    // name — withhold, do not reap.
+    assert!(!mutation_identity_verified("aaa", labeled("bbb"), Absent));
+    assert!(!mutation_identity_verified("aaa", Absent, labeled("bbb")));
+    assert!(!mutation_identity_verified(
         "aaa",
-        Some("aaa"),
-        Some("bbb")
+        labeled("aaa"),
+        labeled("bbb")
     ));
-    // Absent surfaces impose nothing; legacy unattributable
+    // Confirmed absence imposes nothing; legacy unattributable
     // candidates keep legacy behavior.
-    assert!(mutation_identity_compatible("aaa", None, None));
-    assert!(mutation_identity_compatible("", None, None));
-    // Present-but-unlabeled against a resolved sid withholds:
-    // the label check cannot confirm identity.
-    assert!(!mutation_identity_compatible("aaa", Some(""), None));
+    assert!(mutation_identity_verified("aaa", Absent, Absent));
+    assert!(mutation_identity_verified("", Absent, Absent));
+    // Unreadable or unlabeled surfaces withhold: they are never
+    // normalized to verified absence.
+    assert!(!mutation_identity_verified("aaa", Unresolved, Absent));
+    assert!(!mutation_identity_verified("aaa", Absent, Unresolved));
+    assert!(!mutation_identity_verified("aaa", Unresolved, Unresolved));
 }
