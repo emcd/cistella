@@ -261,6 +261,12 @@ fn incomplete_show_never_defaults_to_reapable() {
     blank_active.insert("LoadState".to_string(), "loaded".to_string());
     blank_active.insert("ActiveState".to_string(), String::new());
     assert!(!show_evidence_complete(true, true, &Some(blank_active)));
+    // Whitespace-only values are as meaningless as empty ones:
+    // the query preserves raw strings.
+    let mut space_load = HashMap::new();
+    space_load.insert("LoadState".to_string(), "   ".to_string());
+    space_load.insert("ActiveState".to_string(), "inactive".to_string());
+    assert!(!show_evidence_complete(true, true, &Some(space_load)));
     // Failed or empty show despite the unit file: incomplete.
     assert!(!show_evidence_complete(true, true, &Some(HashMap::new())));
     assert!(!show_evidence_complete(true, true, &None));

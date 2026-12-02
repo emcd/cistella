@@ -129,13 +129,17 @@ pub fn show_evidence_complete(
         None => return false,
         Some(map) => map,
     };
-    match map.get("LoadState").map(String::as_str) {
-        Some("not-found") => true,
-        Some(load) if !load.is_empty() => map
-            .get("ActiveState")
-            .is_some_and(|active| !active.is_empty()),
-        _ => false,
+    let load = map.get("LoadState").map(String::as_str).unwrap_or("");
+    // Whitespace-only is as meaningless as empty: query_unit_props
+    // preserves raw strings, so trim before judging.
+    if load.trim().is_empty() {
+        return false;
     }
+    if load.trim() == "not-found" {
+        return true;
+    }
+    map.get("ActiveState")
+        .is_some_and(|active| !active.trim().is_empty())
 }
 /// Whether a classified candidate may proceed to teardown
 /// under scope: the classification must select reaping AND, for
