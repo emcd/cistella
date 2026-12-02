@@ -283,11 +283,14 @@ fn gc_exited_locked_inner(
     // Phase 1: classify every candidate before mutating anything. Any
     // inspect/exists failure aborts here with zero teardowns, so "fail
     // closed on any inspect error" holds regardless of HashSet order.
-    // Each entry is (container name, session id, reap-as-orphan-unit). The
-    // session id comes from the SAME inspect call as the status (plus the
-    // unit file for absent containers): no second inspect whose failure
-    // could be silently swallowed.
-    let mut to_reap: Vec<(String, String, bool)> = Vec::new();
+    // Each entry is (container name, session id, reap-as-orphan-unit,
+    // classify-time container id). The session id and the immutable
+    // container id come from the SAME inspect call as the status
+    // (plus the unit file for absent containers): no second
+    // inspect whose failure could be silently swallowed, and the
+    // scoped rm binds to this classified id rather than any
+    // newly resolved one.
+    let mut to_reap: Vec<(String, String, bool, Option<String>)> = Vec::new();
     // Session ids of units still present after this run (running
     // or otherwise not selected): tmpdir-orphan eligibility skips
     // them. A failed unit scan aborts the whole gc before any
@@ -316,7 +319,7 @@ fn gc_exited_locked_inner(
             .args([
                 "inspect",
                 "--format",
-                "{{.State.Status}} {{index .Config.Labels \"cistella.id\"}}",
+                "{{.Id}} {{.State.Status}} {{index .Config.Labels \"cistella.id\"}}",
                 &name,
             ])
             .output();
@@ -328,21 +331,29 @@ fn gc_exited_locked_inner(
             Ok(o) => (None, String::from_utf8_lossy(&o.stderr).to_string()),
             Err(e) => (None, e.to_string()),
         };
-        // Status and id ride one call: `<status> <id>`, with `<no value>`
-        // (whitespace-split) when the container carries no `cistella.id`
-        // label. Minted ids never contain whitespace, so parts[1] alone is
-        // exact; anything starting with `<` is podman's missing marker.
-        let (status, mut sid) = match inspected.as_deref() {
+        // Status, session id, and immutable container id ride one
+        // call: `<id> <status> <sid>`, with `<no value>` markers
+        // (whitespace-split) where podman has nothing to report.
+        // Minted ids never contain whitespace and container ids
+        // never do, so fixed positions are exact; anything
+        // starting with `<` is podman's missing marker. The
+        // classified id is bound at the mutation below — never a
+        // newly resolved one.
+        let (status, mut sid, cid) = match inspected.as_deref() {
             Some(out) => {
                 let parts: Vec<&str> = out.split_whitespace().collect();
-                let status = parts.first().unwrap_or(&"").to_string();
-                let sid = match parts.get(1) {
+                let cid = match parts.first() {
                     Some(id) if !id.starts_with('<') => id.to_string(),
                     _ => String::new(),
                 };
-                (Some(status), sid)
+                let status = parts.get(1).unwrap_or(&"").to_string();
+                let sid = match parts.get(2) {
+                    Some(id) if !id.starts_with('<') => id.to_string(),
+                    _ => String::new(),
+                };
+                (Some(status), sid, cid)
             },
-            None => (None, String::new()),
+            None => (None, String::new(), String::new()),
         };
         // Reads for this candidate: the present-container path never
         // queries the unit; the absent-container path reads the unit
@@ -498,6 +509,15 @@ fn gc_exited_locked_inner(
                 name.clone(),
                 sid.clone(),
                 classification.is_orphan_unit,
+                // Absent containers carry no id; present ones
+                // carry the classified immutable id forward so
+                // the scoped rm binds to it, never to a newly
+                // resolved one.
+                if cid.is_empty() {
+                    None
+                } else {
+                    Some(cid.clone())
+                },
             ));
         } else if !sid.is_empty() {
             live_sessions.insert(sid.clone());
@@ -524,7 +544,7 @@ fn gc_exited_locked_inner(
     // The gc operation id, borrowed for the child teardown's
     // parent link. Recomputed per iteration because `op` moves
     // across the scoped call boundary below.
-    for (name, sid, is_orphan_unit) in to_reap {
+    for (name, sid, is_orphan_unit, classified_id) in to_reap {
         // Mutation-time identity, scoped runs only (legacy
         // unscoped runs keep exact legacy behavior): re-resolve
         // both surfaces and require compatibility with the
@@ -558,13 +578,16 @@ fn gc_exited_locked_inner(
         }
         // The container removal binds the destructive command to
         // the selected exited incarnation when scoped: absent
-        // targets need no rm; present targets go by immutable id
-        // only; anything unclear withholds. Legacy runs keep
-        // `rm -f` by name exactly as before.
+        // targets need no rm; present targets go by the
+        // classify-time immutable id only, and only when a fresh
+        // re-inspection shows that same id with the session
+        // label. A newly resolved id is never substituted, and
+        // anything unclear withholds. Legacy runs keep `rm -f`
+        // by name exactly as before.
         let (rm_ok, rm_stderr) = if scope.is_none() {
             run_rm(&name)
         } else {
-            match resolve_rm_target(&name, &sid) {
+            match resolve_rm_target(&name, &sid, classified_id.as_deref()) {
                 RmPlan::SkipAbsent => (
                     false,
                     "skipped: container absent at teardown".to_string(),

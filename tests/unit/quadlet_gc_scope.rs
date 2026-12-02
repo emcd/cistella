@@ -442,47 +442,84 @@ fn inspect_identity_parses_id_and_label() {
 
 #[test]
 fn scoped_rm_binds_command_to_selected_incarnation() {
+    let full_a =
+        "deadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00d";
+    let full_b =
+        "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface";
     // Proven absence needs no rm.
     assert_eq!(
-        plan_container_removal(Some(false), None, None, "aaa"),
+        plan_container_removal(Some(false), None, None, None, "aaa"),
         RmPlan::SkipAbsent
     );
     // Unknown existence withholds.
     assert_eq!(
-        plan_container_removal(None, None, None, "aaa"),
+        plan_container_removal(None, None, None, None, "aaa"),
         RmPlan::Withhold
     );
-    // Present with matching immutable id proceeds by id.
+    // Present with the classified full id plus session label
+    // proceeds by that id.
+    assert_eq!(
+        plan_container_removal(
+            Some(true),
+            Some(full_a),
+            Some(full_a),
+            Some("aaa"),
+            "aaa"
+        ),
+        RmPlan::ById(full_a.to_string())
+    );
+    // Benign same-label replacement: same label, different
+    // full id — withhold, never substitute the new id.
+    assert_eq!(
+        plan_container_removal(
+            Some(true),
+            Some(full_a),
+            Some(full_b),
+            Some("aaa"),
+            "aaa"
+        ),
+        RmPlan::Withhold
+    );
+    // Absent-to-present: no classified id, container arrived
+    // after classification — withhold.
+    assert_eq!(
+        plan_container_removal(
+            Some(true),
+            None,
+            Some(full_a),
+            Some("aaa"),
+            "aaa"
+        ),
+        RmPlan::Withhold
+    );
+    // Abbreviated ids never qualify as immutable targets.
     assert_eq!(
         plan_container_removal(
             Some(true),
             Some("deadbeef01"),
+            Some("deadbeef01"),
             Some("aaa"),
             "aaa"
         ),
-        RmPlan::ById("deadbeef01".to_string())
+        RmPlan::Withhold
     );
-    // Same-name replacement: withhold, do not rm by name.
+    // Present but unreadable, or missing pieces: withhold.
+    assert_eq!(
+        plan_container_removal(Some(true), Some(full_a), None, None, "aaa"),
+        RmPlan::Withhold
+    );
+    assert_eq!(
+        plan_container_removal(Some(true), None, Some(full_a), None, "aaa"),
+        RmPlan::Withhold
+    );
     assert_eq!(
         plan_container_removal(
             Some(true),
-            Some("deadbeef02"),
-            Some("bbb"),
+            Some(""),
+            Some(""),
+            Some("aaa"),
             "aaa"
         ),
-        RmPlan::Withhold
-    );
-    // Present but unreadable, or missing id: withhold.
-    assert_eq!(
-        plan_container_removal(Some(true), Some("deadbeef01"), None, "aaa"),
-        RmPlan::Withhold
-    );
-    assert_eq!(
-        plan_container_removal(Some(true), None, Some("aaa"), "aaa"),
-        RmPlan::Withhold
-    );
-    assert_eq!(
-        plan_container_removal(Some(true), Some(""), Some("aaa"), "aaa"),
         RmPlan::Withhold
     );
 }

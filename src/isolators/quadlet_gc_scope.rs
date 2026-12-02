@@ -254,7 +254,9 @@ pub fn parse_inspect_identity(
 }
 
 /// Immutable-id target for a scoped container removal: absent
-/// targets need no `rm`; present targets go by id only.
+/// targets need no `rm`; present targets go by the
+/// classify-time id only, and only when a fresh re-inspection
+/// shows that same id with the session label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RmPlan {
     /// Proven absent (exit 1): nothing to remove.
@@ -265,40 +267,70 @@ pub enum RmPlan {
     Withhold,
 }
 
+/// Whether an id is a full immutable container id: 64 lowercase
+/// hex characters, the form podman always renders for `.Id`.
+/// Abbreviated prefixes are never accepted as removal targets.
+#[must_use]
+pub fn is_full_container_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Pure decision half of scoped container removal: only exit-1
-/// absence skips; a present container is removed by immutable
-/// id and only when the live label still names the classified
-/// session; everything else withholds. Unit tests pin the
-/// matrix without podman.
+/// absence skips; a present container is removed by the
+/// classify-time immutable id and only when a fresh
+/// re-inspection shows that same full id with the session
+/// label. A newly resolved id is never substituted, and
+/// abbreviated ids never qualify. Unit tests pin the matrix
+/// without podman.
 #[must_use]
 pub fn plan_container_removal(
     present: Option<bool>,
-    container_id: Option<&str>,
+    classified_id: Option<&str>,
+    fresh_id: Option<&str>,
     label: Option<&str>,
     sid: &str,
 ) -> RmPlan {
-    match present {
-        None => RmPlan::Withhold,
-        Some(false) => RmPlan::SkipAbsent,
-        Some(true) => match (container_id, label) {
-            (Some(id), Some(found)) if !id.is_empty() && found == sid => {
-                RmPlan::ById(id.to_string())
-            },
-            _ => RmPlan::Withhold,
+    // Verified absence needs no removal and no identity.
+    if present == Some(false) {
+        return RmPlan::SkipAbsent;
+    }
+    // A present target needs the classify-time full id; the
+    // fresh re-inspection must show that same id with the
+    // session label. Unknown presence withholds.
+    let classified = match classified_id {
+        Some(id) if is_full_container_id(id) => id,
+        _ => return RmPlan::Withhold,
+    };
+    match (present, fresh_id, label) {
+        (Some(true), Some(fresh), Some(found))
+            if fresh == classified && found == sid =>
+        {
+            RmPlan::ById(classified.to_string())
         },
+        _ => RmPlan::Withhold,
     }
 }
 
 /// Resolves what, if anything, a scoped `rm` may touch:
-/// absent targets need no removal; present targets are
-/// removed by immutable container id only when the live
-/// container still carries the classified session. Never
-/// substring-matches diagnostics and never removes by mutable
-/// name.
-pub(crate) fn resolve_rm_target(name: &str, sid: &str) -> RmPlan {
+/// absent targets need no removal; present targets are removed
+/// by the classify-time immutable id only when a fresh
+/// re-inspection shows that same id with the session label.
+/// Never substring-matches diagnostics and never removes by
+/// mutable name.
+pub(crate) fn resolve_rm_target(
+    name: &str,
+    sid: &str,
+    classified_id: Option<&str>,
+) -> RmPlan {
     let present = container_exists(name).ok();
     if present != Some(true) {
-        return plan_container_removal(present, None, None, sid);
+        return plan_container_removal(
+            present,
+            classified_id,
+            None,
+            None,
+            sid,
+        );
     }
     let out = match Command::new("podman")
         .args([
@@ -311,12 +343,24 @@ pub(crate) fn resolve_rm_target(name: &str, sid: &str) -> RmPlan {
     {
         Ok(out) if out.status.success() => out,
         _ => {
-            return plan_container_removal(present, None, None, sid);
+            return plan_container_removal(
+                present,
+                classified_id,
+                None,
+                None,
+                sid,
+            );
         },
     };
     let (id, label) =
         parse_inspect_identity(&String::from_utf8_lossy(&out.stdout));
-    plan_container_removal(present, id.as_deref(), label.as_deref(), sid)
+    plan_container_removal(
+        present,
+        classified_id,
+        id.as_deref(),
+        label.as_deref(),
+        sid,
+    )
 }
 
 /// Runs `podman rm -f` against one target and reports the
