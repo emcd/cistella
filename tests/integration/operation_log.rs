@@ -122,6 +122,34 @@ fn make_orphan(
     (id, container)
 }
 
+/// Plants a stable gc-eligible orphan directly: a never-started
+/// Quadlet unit carrying the session label, reloaded so the
+/// manager reports it inactive. No conduct, no container, no
+/// startup race — the fixture cannot self-teardown, so the gc
+/// under test is the only actor that can remove it.
+fn plant_orphan(home: &str, tag: &str) -> String {
+    let id = cistella::session::mint_session_id();
+    let path = unit_path(home, &id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("quadlet dir exists");
+    }
+    let body = format!(
+        "[Unit]\nDescription=cistella test orphan {tag} {id}\n\n[Container]\nImage=localhost/cistella/opencode:example\nLabel={}={id}\n",
+        cistella::session::LABEL_ID,
+    );
+    std::fs::write(&path, body).expect("plant orphan unit");
+    let mut cmd = Command::new("systemctl");
+    cmd.args(["--user", "daemon-reload"]);
+    let out = run_bounded(cmd, RUN_CISTELLA_TIMEOUT).expect("reload runs");
+    assert!(
+        out.status.success(),
+        "daemon-reload: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(path.exists(), "orphan unit present");
+    id
+}
+
 /// Finds any gc operation log naming this session in a classify
 /// record, and asserts the reap decision plus a success terminal
 /// in the same log. Returns the gc operation id so the caller can
@@ -498,5 +526,96 @@ fn gc_scope_isolates_sibling_fixtures() {
         &gc_id,
         &victim_isolated,
         &container_isolated,
+    );
+}
+
+/// Shared-vs-isolated control on planted orphans: the same
+/// two-orphan layout as the conduct control above, but the
+/// fixtures are never-started units, so no startup death or
+/// self-teardown can interleave. The gc under test is the only
+/// actor that can remove them, which makes the boundary
+/// verdict deterministic.
+#[ignore = "live: requires systemd user manager and podman"]
+#[test]
+fn gc_scope_isolates_stable_orphans() {
+    if !systemd_gate() {
+        return;
+    }
+    let home = home_dir();
+    // Phase 1 (shared scope): sibling gc scoped to both named
+    // fixtures reaps the victim with a receipt. Pre-GC presence
+    // is asserted for both orphans first.
+    let victim_shared = plant_orphan(&home, "scope-stable-shared");
+    let sibling_shared = plant_orphan(&home, "scope-stable-shared-sib");
+    assert!(
+        unit_path(&home, &victim_shared).exists(),
+        "victim present pre-gc"
+    );
+    assert!(
+        unit_path(&home, &sibling_shared).exists(),
+        "sibling present pre-gc"
+    );
+    let scope = format!("{victim_shared},{sibling_shared}");
+    let out = run_gc_isolated(&home, &scope, None);
+    assert!(
+        out.status.success(),
+        "shared sibling gc: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !unit_path(&home, &victim_shared).exists(),
+        "shared sibling gc removes the victim"
+    );
+    assert!(
+        !unit_path(&home, &sibling_shared).exists(),
+        "shared sibling gc removes its own fixture"
+    );
+    let shared_gc = assert_gc_logged_reap(&victim_shared);
+    assert_gc_logged_reap(&sibling_shared);
+    assert_teardown_logged_reload(
+        &shared_gc,
+        &victim_shared,
+        &format!("cistella-{victim_shared}"),
+    );
+    // Phase 2 (isolated scope): fresh orphans, sibling gc scoped
+    // to its own session only with an unopenable log root — the
+    // exact historical receipt-less shape. The victim must
+    // survive unobserved: unit remains, no classify names it.
+    let sibling = plant_orphan(&home, "scope-stable-sib");
+    let victim = plant_orphan(&home, "scope-stable-victim");
+    assert!(unit_path(&home, &victim).exists(), "victim present pre-gc");
+    let blocker = tempfile::NamedTempFile::new().expect("blocker file");
+    let out = run_gc_isolated(&home, &sibling, Some(blocker.path()));
+    assert!(
+        out.status.success(),
+        "isolated sibling gc: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !unit_path(&home, &sibling).exists(),
+        "scoped gc still reaps its own orphan"
+    );
+    assert!(
+        unit_path(&home, &victim).exists(),
+        "scoped sibling gc leaves the victim alone"
+    );
+    assert_no_gc_logged_reap(&victim);
+    // Owning gc, scoped to the victim, reaps with the full
+    // receipt chain intact.
+    let out = run_gc_isolated(&home, &victim, None);
+    assert!(
+        out.status.success(),
+        "owning gc: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !unit_path(&home, &victim).exists(),
+        "owning gc reaps its orphan"
+    );
+    let gc_id = assert_gc_logged_reap(&victim);
+    assert_teardown_logged_reload(
+        &gc_id,
+        &victim,
+        &format!("cistella-{victim}"),
     );
 }
