@@ -112,10 +112,10 @@ pub fn quadlet_unit_candidates(
 /// complete: no unit file or no manager means nothing was
 /// attempted (complete by vacuity); otherwise the map must
 /// carry an explicit not-found LoadState or adequate observed
-/// state (LoadState plus ActiveState). A partial reply must
-/// never fall through to the classification defaults, which
-/// would read a missing ActiveState as inactive. Pure for unit
-/// tests.
+/// state (non-blank LoadState plus non-blank ActiveState). A
+/// partial or blank reply must never fall through to the
+/// classification defaults, which would read a missing
+/// ActiveState as inactive. Pure for unit tests.
 #[must_use]
 pub fn show_evidence_complete(
     unit_file_present: bool,
@@ -125,13 +125,16 @@ pub fn show_evidence_complete(
     if !unit_file_present || !systemd_managed {
         return true;
     }
-    match props.as_ref() {
-        None => false,
-        Some(map) => match map.get("LoadState").map(String::as_str) {
-            Some("not-found") => true,
-            Some(_) => map.contains_key("ActiveState"),
-            None => false,
-        },
+    let map = match props.as_ref() {
+        None => return false,
+        Some(map) => map,
+    };
+    match map.get("LoadState").map(String::as_str) {
+        Some("not-found") => true,
+        Some(load) if !load.is_empty() => map
+            .get("ActiveState")
+            .is_some_and(|active| !active.is_empty()),
+        _ => false,
     }
 }
 /// Whether a classified candidate may proceed to teardown
@@ -195,57 +198,101 @@ pub fn mutation_identity_verified(
     compatible(sid, &unit) && compatible(sid, &container)
 }
 
-/// Re-reads the unit file's session label for a mutation
-/// target: `Absent` when the file is missing, `Unresolved`
-/// when it is unreadable or carries no id label (never
-/// normalized to absence), `Labeled` with the read value
-/// otherwise.
-fn current_unit_label(name: &str) -> LabelObservation {
+/// Reads one unit file's session label from an explicit root:
+/// `Absent` when the path itself is missing, `Unresolved` when
+/// it cannot be a regular readable file with an id (symlink,
+/// directory, lookup error, missing or blank label — a
+/// dangling link's NotFound is not positive absence),
+/// `Labeled` with the read value otherwise. Takes the root so
+/// unit tests drive it against tempdirs; production passes the
+/// Quadlet directory.
+pub fn read_unit_label(dir: &std::path::Path, name: &str) -> LabelObservation {
     use LabelObservation::{Absent, Labeled, Unresolved};
-    let Some(dir) = quadlet_dir() else {
-        return Absent;
-    };
     let path = dir.join(format!("{name}.container"));
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Absent;
+        },
+        Err(_) => return Unresolved,
+        Ok(meta) if !meta.is_file() => return Unresolved,
+        Ok(_) => {},
+    }
     match unit_file_label(&path, LABEL_ID) {
+        Ok(Some(label)) if !label.is_empty() => Labeled(label),
+        // Vanished between the check and the read: absent now.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Absent,
-        Err(_) => Unresolved,
-        Ok(None) => Unresolved,
-        Ok(Some(label)) if label.is_empty() => Unresolved,
-        Ok(Some(label)) => Labeled(label),
+        Ok(_) | Err(_) => Unresolved,
+    }
+}
+
+/// Re-reads the unit file's session label for a mutation
+/// target: unresolvable roots never verify. Production passes
+/// the Quadlet directory.
+fn current_unit_label(name: &str) -> LabelObservation {
+    match quadlet_dir() {
+        Some(dir) => read_unit_label(&dir, name),
+        None => LabelObservation::Unresolved,
+    }
+}
+
+/// Parses one `inspect --format` label rendering: blank and
+/// `<no value>`-style markers mean unreadable, never a label.
+/// Pure so unit tests pin the reader half without a backend.
+#[must_use]
+pub fn parse_inspect_label(stdout: &str) -> Option<String> {
+    let label = stdout.trim().to_string();
+    if label.is_empty() || label.starts_with('<') {
+        None
+    } else {
+        Some(label)
+    }
+}
+
+/// Decision half of the container re-read: only exit-1 absence
+/// is absence; errors and unreadable labels are unresolved.
+/// Pure over the strict existence result plus the parsed label
+/// so unit tests pin reader-to-decision behavior.
+#[must_use]
+pub fn observe_container_label(
+    exists: Option<bool>,
+    label: Option<String>,
+) -> LabelObservation {
+    use LabelObservation::{Absent, Labeled, Unresolved};
+    match (exists, label) {
+        (None, _) => Unresolved,
+        (Some(false), _) => Absent,
+        (Some(true), Some(label)) => Labeled(label),
+        (Some(true), None) => Unresolved,
     }
 }
 
 /// Re-reads the live container's session label for a mutation
-/// target: `Absent` on no-such-object, `Unresolved` when
-/// inspect itself is unclear, `Labeled` with the read value
-/// otherwise.
+/// target through the strict existence primitive: only exit 1
+/// proves absence; every other unclear path withholds. Never
+/// substring-matches stderr.
 fn current_container_label(name: &str) -> LabelObservation {
-    use LabelObservation::{Absent, Labeled, Unresolved};
-    let out = match Command::new("podman")
-        .args([
-            "inspect",
-            "--format",
-            &format!("{{{{index .Config.Labels \"{LABEL_ID}\"}}}}"),
-            name,
-        ])
-        .output()
-    {
-        Ok(out) => out,
-        Err(_) => return Unresolved,
-    };
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("no such object") {
-            return Absent;
+    let exists = container_exists(name).ok();
+    let label = if exists == Some(true) {
+        let out = match Command::new("podman")
+            .args([
+                "inspect",
+                "--format",
+                &format!("{{{{index .Config.Labels \"{LABEL_ID}\"}}}}"),
+                name,
+            ])
+            .output()
+        {
+            Ok(out) => out,
+            Err(_) => return LabelObservation::Unresolved,
+        };
+        if !out.status.success() {
+            return LabelObservation::Unresolved;
         }
-        return Unresolved;
-    }
-    let label = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if label.is_empty() || label.starts_with('<') {
-        Unresolved
+        parse_inspect_label(&String::from_utf8_lossy(&out.stdout))
     } else {
-        Labeled(label)
-    }
+        None
+    };
+    observe_container_label(exists, label)
 }
 
 /// Whether this classification leaves liveness uncertain in a
@@ -602,40 +649,43 @@ fn gc_exited_locked_inner(
                         // Expected absence under Quadlet --rm: a unit file behind
                         // it means orphan candidacy. The session id comes from
                         // the unit file (pure fs read, no podman): the only
-                        // source for `--rm`'d orphans. A lookup error is
-                        // not positive absence: scoped runs refuse the
-                        // candidate and withhold sweeps, unscoped runs
-                        // keep the legacy absent reading.
+                        // source for `--rm`'d orphans.
                         if let Some(dir) = quadlet_dir() {
                             let path = dir.join(format!("{name}.container"));
-                            match std::fs::symlink_metadata(&path) {
-                                Err(error)
-                                    if error.kind()
-                                        == std::io::ErrorKind::NotFound =>
-                                {
-                                    // Positive absence: no unit file.
-                                },
-                                Err(_) => {
-                                    if scope.is_some() {
+                            // Legacy presence shape (follow-links; all
+                            // errors read as absent) drives
+                            // classification exactly as before.
+                            let present = path.exists();
+                            if scope.is_some() {
+                                // A lookup error is not positive
+                                // absence even so: distinguish it for
+                                // the scoped evidence gate.
+                                match std::fs::symlink_metadata(&path) {
+                                    Ok(_) => {},
+                                    Err(error)
+                                        if error.kind()
+                                            == std::io::ErrorKind::NotFound =>
+                                    {
+                                    },
+                                    Err(_) => {
                                         evidence_incomplete = true;
                                         continue;
-                                    }
-                                },
-                                Ok(_) => {
-                                    unit_file_present = true;
-                                    if sid.is_empty() {
-                                        sid = unit_file_label(&path, LABEL_ID)
-                                            .ok()
-                                            .flatten()
-                                            .unwrap_or_default();
-                                    }
-                                    if systemd {
-                                        let service =
-                                            format!("{name}.service");
-                                        unit_props =
-                                            Some(query_unit_props(&service));
-                                    }
-                                },
+                                    },
+                                }
+                            }
+                            if present {
+                                unit_file_present = true;
+                                if sid.is_empty() {
+                                    sid = unit_file_label(&path, LABEL_ID)
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_default();
+                                }
+                                if systemd {
+                                    let service = format!("{name}.service");
+                                    unit_props =
+                                        Some(query_unit_props(&service));
+                                }
                             }
                         }
                     }

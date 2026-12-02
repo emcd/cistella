@@ -251,6 +251,16 @@ fn incomplete_show_never_defaults_to_reapable() {
     let mut partial = HashMap::new();
     partial.insert("LoadState".to_string(), "loaded".to_string());
     assert!(!show_evidence_complete(true, true, &Some(partial)));
+    // Blank values are not observations: a blank LoadState or a
+    // blank ActiveState with a loaded unit never counts.
+    let mut blank_load = HashMap::new();
+    blank_load.insert("LoadState".to_string(), String::new());
+    blank_load.insert("ActiveState".to_string(), "inactive".to_string());
+    assert!(!show_evidence_complete(true, true, &Some(blank_load)));
+    let mut blank_active = HashMap::new();
+    blank_active.insert("LoadState".to_string(), "loaded".to_string());
+    blank_active.insert("ActiveState".to_string(), String::new());
+    assert!(!show_evidence_complete(true, true, &Some(blank_active)));
     // Failed or empty show despite the unit file: incomplete.
     assert!(!show_evidence_complete(true, true, &Some(HashMap::new())));
     assert!(!show_evidence_complete(true, true, &None));
@@ -321,4 +331,85 @@ fn mutation_requires_compatible_identity() {
     assert!(!mutation_identity_verified("aaa", Unresolved, Absent));
     assert!(!mutation_identity_verified("aaa", Absent, Unresolved));
     assert!(!mutation_identity_verified("aaa", Unresolved, Unresolved));
+}
+
+#[test]
+fn unit_reader_distinguishes_absence_from_unresolved() {
+    use LabelObservation::{Absent, Labeled, Unresolved};
+    use cistella::isolators::quadlet_gc::{LabelObservation, read_unit_label};
+    let dir = tempfile::tempdir().expect("tmpdir");
+    // Missing path is positive absence.
+    assert!(matches!(
+        read_unit_label(dir.path(), "cistella-gone"),
+        Absent
+    ));
+    // Labeled file reads through.
+    std::fs::write(
+        dir.path().join("cistella-aaa.container"),
+        "[Unit]\n[Container]\nLabel=cistella.id=aaa\n",
+    )
+    .expect("plant unit");
+    assert!(matches!(
+        read_unit_label(dir.path(), "cistella-aaa"),
+        Labeled(label) if label == "aaa"
+    ));
+    // Present but unlabeled file is unresolved, never absence.
+    std::fs::write(
+        dir.path().join("cistella-bbb.container"),
+        "[Unit]\n[Container]\nImage=example\n",
+    )
+    .expect("plant unit");
+    assert!(matches!(
+        read_unit_label(dir.path(), "cistella-bbb"),
+        Unresolved
+    ));
+    // Dangling symlink: the link exists but the unit does not —
+    // NotFound on read is not proof the path itself is missing.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(
+            dir.path().join("nowhere-target"),
+            dir.path().join("cistella-dangle.container"),
+        )
+        .expect("plant link");
+        assert!(matches!(
+            read_unit_label(dir.path(), "cistella-dangle"),
+            Unresolved
+        ));
+    }
+    // Non-file at the unit path is anomalous, not absent.
+    std::fs::create_dir(dir.path().join("cistella-dir.container"))
+        .expect("plant dir");
+    assert!(matches!(
+        read_unit_label(dir.path(), "cistella-dir"),
+        Unresolved
+    ));
+}
+
+#[test]
+fn container_reader_pins_observation_paths() {
+    use LabelObservation::{Absent, Labeled, Unresolved};
+    use cistella::isolators::quadlet_gc::{
+        LabelObservation, observe_container_label, parse_inspect_label,
+    };
+    // Label rendering: blank and missing markers are unreadable.
+    assert_eq!(parse_inspect_label("abc123\n"), Some("abc123".to_string()));
+    assert_eq!(parse_inspect_label("  \n"), None);
+    assert_eq!(parse_inspect_label("<no value>\n"), None);
+    // Typed error: unknown, never absence.
+    assert!(matches!(observe_container_label(None, None), Unresolved));
+    // Only exit-1 absence is absence — even with a label string
+    // attached, which cannot happen through the wrapper.
+    assert!(matches!(observe_container_label(Some(false), None), Absent));
+    // Present with a matching label proceeds.
+    assert!(matches!(
+        observe_container_label(Some(true), Some("aaa".to_string())),
+        Labeled(label) if label == "aaa"
+    ));
+    // Present but unreadable, or unlabeled: withhold.
+    assert!(matches!(
+        observe_container_label(Some(true), None),
+        Unresolved
+    ));
 }
