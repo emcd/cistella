@@ -8,7 +8,7 @@
 
 use std::process::Command;
 
-use super::quadlet::{container_exists, quadlet_dir};
+use super::quadlet::container_exists;
 use super::quadlet_gc::CandidateClassification;
 use crate::registry::unit_file_label;
 use crate::session::LABEL_ID;
@@ -175,30 +175,6 @@ pub enum LabelObservation {
     Labeled(String),
 }
 
-/// Whether both mutation surfaces are compatible with the
-/// classified session: confirmed absence imposes nothing (the
-/// teardown tolerates absence); anything present must match.
-/// Unresolved or conflicting evidence withholds the mutation —
-/// and, via the caller, the dependent sweeps — instead of
-/// acting by mutable name. Pure over the observations so unit
-/// tests pin the observation-to-decision path, not just option
-/// pairs.
-#[must_use]
-pub fn mutation_identity_verified(
-    sid: &str,
-    unit: LabelObservation,
-    container: LabelObservation,
-) -> bool {
-    fn compatible(sid: &str, observed: &LabelObservation) -> bool {
-        match observed {
-            LabelObservation::Absent => true,
-            LabelObservation::Unresolved => false,
-            LabelObservation::Labeled(label) => label == sid,
-        }
-    }
-    compatible(sid, &unit) && compatible(sid, &container)
-}
-
 /// Reads one unit file's session label from an explicit root:
 /// `Absent` when the path itself is missing, `Unresolved` when
 /// it cannot be a regular readable file with an id (symlink,
@@ -226,141 +202,174 @@ pub fn read_unit_label(dir: &std::path::Path, name: &str) -> LabelObservation {
     }
 }
 
-/// Re-reads the unit file's session label for a mutation
-/// target: unresolvable roots never verify. Production passes
-/// the Quadlet directory.
-pub(crate) fn current_unit_label(name: &str) -> LabelObservation {
-    match quadlet_dir() {
-        Some(dir) => read_unit_label(&dir, name),
-        None => LabelObservation::Unresolved,
-    }
-}
-
-/// Parses one `inspect --format "{{.Id}} {{index ...}}"`
-/// rendering into the immutable container id plus the parsed
-/// session label. Pure so unit tests pin it without podman.
-#[must_use]
-pub fn parse_inspect_identity(
-    stdout: &str,
-) -> (Option<String>, Option<String>) {
-    let mut parts = stdout.split_whitespace();
-    let id = parts
-        .next()
-        .filter(|s| !s.is_empty() && !s.starts_with('<'));
-    let label = parts
-        .next()
-        .filter(|label| !label.is_empty() && !label.starts_with('<'));
-    (id.map(str::to_string), label.map(str::to_string))
-}
-
-/// Immutable-id target for a scoped container removal: absent
-/// targets need no `rm`; present targets go by the
-/// classify-time id only, and only when a fresh re-inspection
-/// shows that same id with the session label.
+/// Fresh container state re-inspected at mutation time.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RmPlan {
-    /// Proven absent (exit 1): nothing to remove.
-    SkipAbsent,
-    /// Remove exactly this container id.
-    ById(String),
-    /// Identity unknown or changed: withhold the removal.
-    Withhold,
+pub struct FreshContainer {
+    /// Strict existence: `None` is unknown, only exit 1 proves
+    /// absence.
+    pub present: Option<bool>,
+    /// Immutable container id when listed.
+    pub id: Option<String>,
+    /// Backend status when listed.
+    pub status: Option<String>,
+    /// Session label when readable.
+    pub label: Option<String>,
 }
 
-/// Whether an id is a full immutable container id: 64 lowercase
-/// hex characters, the form podman always renders for `.Id`.
-/// Abbreviated prefixes are never accepted as removal targets.
-#[must_use]
-pub fn is_full_container_id(id: &str) -> bool {
-    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Pure decision half of scoped container removal: only exit-1
-/// absence skips; a present container is removed by the
-/// classify-time immutable id and only when a fresh
-/// re-inspection shows that same full id with the session
-/// label. A newly resolved id is never substituted, and
-/// abbreviated ids never qualify. Unit tests pin the matrix
-/// without podman.
-#[must_use]
-pub fn plan_container_removal(
-    present: Option<bool>,
-    classified_id: Option<&str>,
-    fresh_id: Option<&str>,
-    label: Option<&str>,
-    sid: &str,
-) -> RmPlan {
-    // Verified absence needs no removal and no identity.
-    if present == Some(false) {
-        return RmPlan::SkipAbsent;
-    }
-    // A present target needs the classify-time full id; the
-    // fresh re-inspection must show that same id with the
-    // session label. Unknown presence withholds.
-    let classified = match classified_id {
-        Some(id) if is_full_container_id(id) => id,
-        _ => return RmPlan::Withhold,
-    };
-    match (present, fresh_id, label) {
-        (Some(true), Some(fresh), Some(found))
-            if fresh == classified && found == sid =>
-        {
-            RmPlan::ById(classified.to_string())
+/// Re-inspects one container for a scoped mutation: strict
+/// existence first, then a single id/status/label inspect.
+/// Anything unclear stays unknown — never substring-matched,
+/// never defaulted.
+pub(crate) fn reinspect_container(name: &str) -> FreshContainer {
+    let present = match container_exists(name) {
+        Ok(present) => Some(present),
+        Err(_) => {
+            return FreshContainer {
+                present: None,
+                id: None,
+                status: None,
+                label: None,
+            };
         },
-        _ => RmPlan::Withhold,
-    }
-}
-
-/// Resolves what, if anything, a scoped `rm` may touch:
-/// absent targets need no removal; present targets are removed
-/// by the classify-time immutable id only when a fresh
-/// re-inspection shows that same id with the session label.
-/// Never substring-matches diagnostics and never removes by
-/// mutable name.
-pub(crate) fn resolve_rm_target(
-    name: &str,
-    sid: &str,
-    classified_id: Option<&str>,
-) -> RmPlan {
-    let present = container_exists(name).ok();
+    };
     if present != Some(true) {
-        return plan_container_removal(
+        return FreshContainer {
             present,
-            classified_id,
-            None,
-            None,
-            sid,
-        );
+            id: None,
+            status: None,
+            label: None,
+        };
     }
     let out = match Command::new("podman")
         .args([
             "inspect",
             "--format",
-            &format!("{{{{.Id}} {{index .Config.Labels \"{LABEL_ID}\"}}}}"),
+            &format!(
+                "{{{{.Id}} {{.State.Status}} {{index .Config.Labels \"{LABEL_ID}\"}}}}"
+            ),
             name,
         ])
         .output()
     {
         Ok(out) if out.status.success() => out,
         _ => {
-            return plan_container_removal(
+            return FreshContainer {
                 present,
-                classified_id,
-                None,
-                None,
-                sid,
-            );
+                id: None,
+                status: None,
+                label: None,
+            };
         },
     };
-    let (id, label) =
-        parse_inspect_identity(&String::from_utf8_lossy(&out.stdout));
-    plan_container_removal(
+    let (id, status, label) =
+        parse_inspect_full(&String::from_utf8_lossy(&out.stdout));
+    FreshContainer {
         present,
-        classified_id,
-        id.as_deref(),
-        label.as_deref(),
-        sid,
+        id,
+        status,
+        label,
+    }
+}
+
+/// How a verified scoped teardown removes the container, if at
+/// all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopedRm {
+    /// Proven absent: nothing to remove.
+    SkipAbsent,
+    /// Remove exactly this container id.
+    ById(String),
+}
+
+/// Whether a scoped mutation target verified end to end:
+/// proceed carries the `rm` plan; withhold stops teardown and
+/// `rm` alike and withholds dependent sweeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopedDecision {
+    Proceed(ScopedRm),
+    Withhold,
+}
+
+/// Gates the named teardown before any side effect: the unit
+/// surface must name the session (absence is handled by the
+/// teardown's own already-absent path; anything unreadable or
+/// mismatched withholds), and a fresh container re-inspection
+/// must match the classified absence or full id, still exited
+/// and labeled. A newly resolved id is never substituted; the
+/// teardown and the `rm` that follows it both rest on this one
+/// verification. Pure over re-read observations so unit tests
+/// pin the observation-to-decision path, including the benign
+/// same-label/different-id and absent-to-present cases.
+#[must_use]
+pub fn decide_scoped_teardown(
+    sid: &str,
+    classified_absent: bool,
+    classified_id: Option<&str>,
+    unit: LabelObservation,
+    fresh: &FreshContainer,
+) -> ScopedDecision {
+    use LabelObservation::{Labeled, Unresolved};
+    match unit {
+        Unresolved => return ScopedDecision::Withhold,
+        Labeled(label) if label != sid => return ScopedDecision::Withhold,
+        _ => {},
+    }
+    if classified_absent {
+        // Orphan path: the container must still be absent
+        // (verified, not assumed). Any arrival withholds —
+        // without a classified id nothing can bind it.
+        return match fresh.present {
+            Some(false) => ScopedDecision::Proceed(ScopedRm::SkipAbsent),
+            _ => ScopedDecision::Withhold,
+        };
+    }
+    // Exited path: the same full immutable id, still exited,
+    // still labeled for this session.
+    let classified = match classified_id {
+        Some(id) if is_full_container_id(id) => id,
+        _ => return ScopedDecision::Withhold,
+    };
+    match (&fresh.present, &fresh.id, &fresh.status, &fresh.label) {
+        (Some(true), Some(id), Some(status), Some(label))
+            if id == classified && label == sid && status == "exited" =>
+        {
+            ScopedDecision::Proceed(ScopedRm::ById(classified.to_string()))
+        },
+        _ => ScopedDecision::Withhold,
+    }
+}
+
+/// Parses one `inspect --format "{{.Id}} {{.State.Status}}
+/// {{index ...}}"` rendering into the immutable container id,
+/// the backend status, and the parsed session label. Pure so
+/// unit tests pin it without podman.
+#[must_use]
+pub fn parse_inspect_full(
+    stdout: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut parts = stdout.split_whitespace();
+    let id = parts
+        .next()
+        .filter(|s| !s.is_empty() && !s.starts_with('<'));
+    let status = parts
+        .next()
+        .filter(|s| !s.is_empty() && !s.starts_with('<'));
+    let label = parts
+        .next()
+        .filter(|label| !label.is_empty() && !label.starts_with('<'));
+    (
+        id.map(str::to_string),
+        status.map(str::to_string),
+        label.map(str::to_string),
     )
+}
+
+/// Whether an id is a full immutable container id: 64 hex
+/// characters, the form podman always renders for `.Id`.
+/// Abbreviated prefixes never qualify as removal targets.
+#[must_use]
+pub fn is_full_container_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Runs `podman rm -f` against one target and reports the
@@ -372,66 +381,6 @@ pub(crate) fn run_rm(target: &str) -> (bool, String) {
         .map(|output| String::from_utf8_lossy(&output.stderr).to_string())
         .unwrap_or_default();
     (rm_ok, rm_stderr)
-}
-
-/// Parses one `inspect --format` label rendering: blank and
-/// `<no value>`-style markers mean unreadable, never a label.
-/// Pure so unit tests pin the reader half without a backend.
-#[must_use]
-pub fn parse_inspect_label(stdout: &str) -> Option<String> {
-    let label = stdout.trim().to_string();
-    if label.is_empty() || label.starts_with('<') {
-        None
-    } else {
-        Some(label)
-    }
-}
-
-/// Decision half of the container re-read: only exit-1 absence
-/// is absence; errors and unreadable labels are unresolved.
-/// Pure over the strict existence result plus the parsed label
-/// so unit tests pin reader-to-decision behavior.
-#[must_use]
-pub fn observe_container_label(
-    exists: Option<bool>,
-    label: Option<String>,
-) -> LabelObservation {
-    use LabelObservation::{Absent, Labeled, Unresolved};
-    match (exists, label) {
-        (None, _) => Unresolved,
-        (Some(false), _) => Absent,
-        (Some(true), Some(label)) => Labeled(label),
-        (Some(true), None) => Unresolved,
-    }
-}
-
-/// Re-reads the live container's session label for a mutation
-/// target through the strict existence primitive: only exit 1
-/// proves absence; every other unclear path withholds. Never
-/// substring-matches stderr.
-pub(crate) fn current_container_label(name: &str) -> LabelObservation {
-    let exists = container_exists(name).ok();
-    let label = if exists == Some(true) {
-        let out = match Command::new("podman")
-            .args([
-                "inspect",
-                "--format",
-                &format!("{{{{index .Config.Labels \"{LABEL_ID}\"}}}}"),
-                name,
-            ])
-            .output()
-        {
-            Ok(out) => out,
-            Err(_) => return LabelObservation::Unresolved,
-        };
-        if !out.status.success() {
-            return LabelObservation::Unresolved;
-        }
-        parse_inspect_label(&String::from_utf8_lossy(&out.stdout))
-    } else {
-        None
-    };
-    observe_container_label(exists, label)
 }
 
 /// Whether this classification leaves liveness uncertain in a

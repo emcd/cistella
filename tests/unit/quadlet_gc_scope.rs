@@ -12,11 +12,11 @@ use std::collections::{HashMap, HashSet};
 use cistella::attestation::{Attestation, Incarnation};
 use cistella::isolators::quadlet_gc::classify_candidate;
 use cistella::isolators::quadlet_gc_scope::{
-    GC_SCOPE_ENV, LabelObservation, RmPlan, mutation_identity_verified,
-    observe_container_label, parse_gc_scope, parse_inspect_identity,
-    parse_inspect_label, plan_container_removal, quadlet_unit_candidates,
-    read_unit_label, scope_allows, scope_from_env, scope_permits_reap,
-    show_evidence_complete, unresolved_live_possible,
+    FreshContainer, GC_SCOPE_ENV, LabelObservation, ScopedDecision, ScopedRm,
+    decide_scoped_teardown, is_full_container_id, parse_gc_scope,
+    parse_inspect_full, quadlet_unit_candidates, read_unit_label,
+    scope_allows, scope_from_env, scope_permits_reap, show_evidence_complete,
+    unresolved_live_possible,
 };
 
 fn set(names: &[&str]) -> HashSet<String> {
@@ -304,39 +304,6 @@ fn incomplete_enumeration_marks_evidence() {
         std::collections::HashSet::from(["cistella-aaa".to_string()])
     );
 }
-
-#[test]
-fn mutation_requires_compatible_identity() {
-    use LabelObservation::{Absent, Labeled, Unresolved};
-    let labeled = |s: &str| Labeled(s.to_string());
-    // Matching surfaces proceed.
-    assert!(mutation_identity_verified("aaa", labeled("aaa"), Absent));
-    assert!(mutation_identity_verified("aaa", Absent, labeled("aaa")));
-    assert!(mutation_identity_verified(
-        "aaa",
-        labeled("aaa"),
-        labeled("aaa")
-    ));
-    // Benign same-name mismatch: another session under this
-    // name — withhold, do not reap.
-    assert!(!mutation_identity_verified("aaa", labeled("bbb"), Absent));
-    assert!(!mutation_identity_verified("aaa", Absent, labeled("bbb")));
-    assert!(!mutation_identity_verified(
-        "aaa",
-        labeled("aaa"),
-        labeled("bbb")
-    ));
-    // Confirmed absence imposes nothing; legacy unattributable
-    // candidates keep legacy behavior.
-    assert!(mutation_identity_verified("aaa", Absent, Absent));
-    assert!(mutation_identity_verified("", Absent, Absent));
-    // Unreadable or unlabeled surfaces withhold: they are never
-    // normalized to verified absence.
-    assert!(!mutation_identity_verified("aaa", Unresolved, Absent));
-    assert!(!mutation_identity_verified("aaa", Absent, Unresolved));
-    assert!(!mutation_identity_verified("aaa", Unresolved, Unresolved));
-}
-
 #[test]
 fn unit_reader_distinguishes_absence_from_unresolved() {
     use LabelObservation::{Absent, Labeled, Unresolved};
@@ -391,33 +358,10 @@ fn unit_reader_distinguishes_absence_from_unresolved() {
 }
 
 #[test]
-fn container_reader_pins_observation_paths() {
-    use LabelObservation::{Absent, Labeled, Unresolved};
-    // Label rendering: blank and missing markers are unreadable.
-    assert_eq!(parse_inspect_label("abc123\n"), Some("abc123".to_string()));
-    assert_eq!(parse_inspect_label("  \n"), None);
-    assert_eq!(parse_inspect_label("<no value>\n"), None);
-    // Typed error: unknown, never absence.
-    assert!(matches!(observe_container_label(None, None), Unresolved));
-    // Only exit-1 absence is absence — even with a label string
-    // attached, which cannot happen through the wrapper.
-    assert!(matches!(observe_container_label(Some(false), None), Absent));
-    // Present with a matching label proceeds.
-    assert!(matches!(
-        observe_container_label(Some(true), Some("aaa".to_string())),
-        Labeled(label) if label == "aaa"
-    ));
-    // Present but unreadable, or unlabeled: withhold.
-    assert!(matches!(
-        observe_container_label(Some(true), None),
-        Unresolved
-    ));
-}
-
-#[test]
-fn inspect_identity_parses_id_and_label() {
-    let (id, label) = parse_inspect_identity(
-        "deadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00d aaa\n",
+fn inspect_full_parses_id_status_and_label() {
+    // Full rendering: all three fields.
+    let (id, status, label) = parse_inspect_full(
+        "deadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00d running aaa\n",
     );
     assert_eq!(
         id.as_deref(),
@@ -425,101 +369,194 @@ fn inspect_identity_parses_id_and_label() {
             "deadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00d"
         )
     );
+    assert_eq!(status.as_deref(), Some("running"));
     assert_eq!(label.as_deref(), Some("aaa"));
-    // Missing label marker parses to no label, id intact.
-    let (id, label) = parse_inspect_identity("deadbeef01 <no value>\n");
+    // Missing label marker parses to no label, id and status intact.
+    let (id, status, label) =
+        parse_inspect_full("deadbeef01 exited <no value>\n");
     assert_eq!(id.as_deref(), Some("deadbeef01"));
+    assert_eq!(status.as_deref(), Some("exited"));
     assert_eq!(label, None);
     // Empty rendering parses to nothing.
-    let (id, label) = parse_inspect_identity("\n");
+    let (id, status, label) = parse_inspect_full("\n");
     assert_eq!(id, None);
+    assert_eq!(status, None);
     assert_eq!(label, None);
-    // Empty id with a label never verifies: no immutable target.
-    let (id, label) = parse_inspect_identity("  \n");
+    // Empty id never verifies: no immutable target.
+    let (id, status, label) = parse_inspect_full("  \n");
     assert_eq!(id, None);
+    assert_eq!(status, None);
     assert_eq!(label, None);
 }
 
 #[test]
-fn scoped_rm_binds_command_to_selected_incarnation() {
+fn full_container_id_requires_64_hex() {
+    assert!(is_full_container_id(&"ab".repeat(32)));
+    assert!(is_full_container_id(&"AB".repeat(32)));
+    assert!(!is_full_container_id("deadbeef01"));
+    assert!(!is_full_container_id(""));
+    assert!(!is_full_container_id(&"zz".repeat(32)));
+    assert!(!is_full_container_id(&"ab".repeat(33)));
+}
+
+#[test]
+fn scoped_teardown_binds_verified_identity_only() {
+    use LabelObservation::{Absent, Labeled, Unresolved};
     let full_a =
         "deadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00d";
     let full_b =
         "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface";
-    // Proven absence needs no rm.
+    let labeled_a = Labeled("aaa".to_string());
+    let present_a = FreshContainer {
+        present: Some(true),
+        id: Some(full_a.to_string()),
+        status: Some("exited".to_string()),
+        label: Some("aaa".to_string()),
+    };
+    let absent = FreshContainer {
+        present: Some(false),
+        id: None,
+        status: None,
+        label: None,
+    };
+    // Orphan path: verified absence proceeds without an id.
     assert_eq!(
-        plan_container_removal(Some(false), None, None, None, "aaa"),
-        RmPlan::SkipAbsent
+        decide_scoped_teardown("aaa", true, None, Absent, &absent),
+        ScopedDecision::Proceed(ScopedRm::SkipAbsent)
     );
-    // Unknown existence withholds.
     assert_eq!(
-        plan_container_removal(None, None, None, None, "aaa"),
-        RmPlan::Withhold
+        decide_scoped_teardown("aaa", true, None, labeled_a.clone(), &absent),
+        ScopedDecision::Proceed(ScopedRm::SkipAbsent)
     );
-    // Present with the classified full id plus session label
-    // proceeds by that id.
+    // Absent-to-present arrival: without a classified id
+    // nothing binds the newcomer — withhold, do not reap.
+    let arrived = FreshContainer {
+        present: Some(true),
+        id: Some(full_a.to_string()),
+        status: Some("created".to_string()),
+        label: Some("aaa".to_string()),
+    };
     assert_eq!(
-        plan_container_removal(
-            Some(true),
+        decide_scoped_teardown("aaa", true, None, Absent, &arrived),
+        ScopedDecision::Withhold
+    );
+    // Unknown presence withholds even with a classified id.
+    let unknown = FreshContainer {
+        present: None,
+        id: None,
+        status: None,
+        label: None,
+    };
+    assert_eq!(
+        decide_scoped_teardown(
+            "aaa",
+            false,
             Some(full_a),
-            Some(full_a),
-            Some("aaa"),
-            "aaa"
+            labeled_a.clone(),
+            &unknown
         ),
-        RmPlan::ById(full_a.to_string())
+        ScopedDecision::Withhold
+    );
+    // Exited path: the same full id, still exited, still
+    // labeled — proceeds by that id.
+    assert_eq!(
+        decide_scoped_teardown(
+            "aaa",
+            false,
+            Some(full_a),
+            labeled_a.clone(),
+            &present_a
+        ),
+        ScopedDecision::Proceed(ScopedRm::ById(full_a.to_string()))
     );
     // Benign same-label replacement: same label, different
     // full id — withhold, never substitute the new id.
+    let replaced = FreshContainer {
+        present: Some(true),
+        id: Some(full_b.to_string()),
+        status: Some("exited".to_string()),
+        label: Some("aaa".to_string()),
+    };
     assert_eq!(
-        plan_container_removal(
-            Some(true),
+        decide_scoped_teardown(
+            "aaa",
+            false,
             Some(full_a),
-            Some(full_b),
-            Some("aaa"),
-            "aaa"
+            labeled_a.clone(),
+            &replaced
         ),
-        RmPlan::Withhold
+        ScopedDecision::Withhold
     );
-    // Absent-to-present: no classified id, container arrived
-    // after classification — withhold.
+    // Abbreviated ids never qualify, even matching.
+    let short = FreshContainer {
+        present: Some(true),
+        id: Some("deadbeef01".to_string()),
+        status: Some("exited".to_string()),
+        label: Some("aaa".to_string()),
+    };
     assert_eq!(
-        plan_container_removal(
-            Some(true),
-            None,
+        decide_scoped_teardown(
+            "aaa",
+            false,
+            Some("deadbeef01"),
+            labeled_a.clone(),
+            &short
+        ),
+        ScopedDecision::Withhold
+    );
+    // Present but relabeled, or no longer exited: withhold.
+    let relabeled = FreshContainer {
+        present: Some(true),
+        id: Some(full_a.to_string()),
+        status: Some("exited".to_string()),
+        label: Some("bbb".to_string()),
+    };
+    assert_eq!(
+        decide_scoped_teardown(
+            "aaa",
+            false,
             Some(full_a),
-            Some("aaa"),
-            "aaa"
+            labeled_a.clone(),
+            &relabeled
         ),
-        RmPlan::Withhold
+        ScopedDecision::Withhold
     );
-    // Abbreviated ids never qualify as immutable targets.
+    let restarted = FreshContainer {
+        present: Some(true),
+        id: Some(full_a.to_string()),
+        status: Some("running".to_string()),
+        label: Some("aaa".to_string()),
+    };
     assert_eq!(
-        plan_container_removal(
-            Some(true),
-            Some("deadbeef01"),
-            Some("deadbeef01"),
-            Some("aaa"),
-            "aaa"
+        decide_scoped_teardown(
+            "aaa",
+            false,
+            Some(full_a),
+            labeled_a.clone(),
+            &restarted
         ),
-        RmPlan::Withhold
+        ScopedDecision::Withhold
     );
-    // Present but unreadable, or missing pieces: withhold.
+    // Unreadable or mismatched unit withholds everything,
+    // including the otherwise-proven orphan path.
     assert_eq!(
-        plan_container_removal(Some(true), Some(full_a), None, None, "aaa"),
-        RmPlan::Withhold
-    );
-    assert_eq!(
-        plan_container_removal(Some(true), None, Some(full_a), None, "aaa"),
-        RmPlan::Withhold
+        decide_scoped_teardown("aaa", true, None, Unresolved, &absent),
+        ScopedDecision::Withhold
     );
     assert_eq!(
-        plan_container_removal(
-            Some(true),
-            Some(""),
-            Some(""),
-            Some("aaa"),
-            "aaa"
+        decide_scoped_teardown(
+            "aaa",
+            false,
+            Some(full_a),
+            Labeled("bbb".to_string()),
+            &present_a
         ),
-        RmPlan::Withhold
+        ScopedDecision::Withhold
+    );
+    // Present container, missing classified id, no label to
+    // bind: withhold.
+    assert_eq!(
+        decide_scoped_teardown("aaa", false, None, labeled_a, &present_a),
+        ScopedDecision::Withhold
     );
 }

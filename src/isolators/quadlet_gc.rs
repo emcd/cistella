@@ -12,10 +12,10 @@ use crate::isolators::quadlet::{
     teardown_inner_with_parent,
 };
 use crate::isolators::quadlet_gc_scope::{
-    GC_SCOPE_ENV, RmPlan, current_container_label, current_unit_label,
-    mutation_identity_verified, quadlet_unit_candidates, resolve_rm_target,
-    run_rm, scope_allows, scope_from_env, scope_permits_reap,
-    show_evidence_complete, unresolved_live_possible,
+    GC_SCOPE_ENV, LabelObservation, ScopedDecision, ScopedRm,
+    decide_scoped_teardown, quadlet_unit_candidates, read_unit_label,
+    reinspect_container, run_rm, scope_allows, scope_from_env,
+    scope_permits_reap, show_evidence_complete, unresolved_live_possible,
 };
 use crate::lock::LockGuard;
 use crate::operation_log;
@@ -545,66 +545,59 @@ fn gc_exited_locked_inner(
     // parent link. Recomputed per iteration because `op` moves
     // across the scoped call boundary below.
     for (name, sid, is_orphan_unit, classified_id) in to_reap {
-        // Mutation-time identity, scoped runs only (legacy
-        // unscoped runs keep exact legacy behavior): re-resolve
-        // both surfaces and require compatibility with the
-        // classified session. A same-name replacement that
-        // arrived between classify and mutate — or an
-        // unreadable surface — withholds the mutation instead
-        // of acting by mutable name, for the unit teardown and
-        // the container removal alike. The creation lock is the
-        // existing mutual exclusion; this check is consistency,
-        // not a sandbox.
-        if scope.is_some()
-            && !mutation_identity_verified(
+        // Scoped runs verify the full target state before ANY
+        // side effect: the unit surface must name the session,
+        // and a fresh container re-inspection must match the
+        // classified absence or full id, still exited and
+        // labeled. A newly resolved id is never substituted;
+        // anything unclear withholds teardown and rm alike
+        // (with a scan note) and dependent sweeps downstream.
+        // Unscoped runs keep exact legacy behavior. The
+        // creation lock is the existing mutual exclusion; this
+        // check is consistency, not a sandbox.
+        let scoped_rm = if scope.is_some() {
+            let unit = match quadlet_dir() {
+                Some(dir) => read_unit_label(&dir, &name),
+                None => LabelObservation::Unresolved,
+            };
+            let fresh = reinspect_container(&name);
+            match decide_scoped_teardown(
                 &sid,
-                current_unit_label(&name),
-                current_container_label(&name),
-            )
-        {
-            operation_log::record_gc_scan(
-                op,
-                "withheld-identity-changed",
-                &format!(
-                    "{name} identity unreadable or changed before teardown"
-                ),
-            );
-            evidence_incomplete = true;
-            continue;
-        }
-        if systemd {
-            let parent = op.as_ref().map(|op| op.id().to_string());
-            teardown_inner_with_parent(&name, &sid, parent.as_deref())?;
-        }
-        // The container removal binds the destructive command to
-        // the selected exited incarnation when scoped: absent
-        // targets need no rm; present targets go by the
-        // classify-time immutable id only, and only when a fresh
-        // re-inspection shows that same id with the session
-        // label. A newly resolved id is never substituted, and
-        // anything unclear withholds. Legacy runs keep `rm -f`
-        // by name exactly as before.
-        let (rm_ok, rm_stderr) = if scope.is_none() {
-            run_rm(&name)
-        } else {
-            match resolve_rm_target(&name, &sid, classified_id.as_deref()) {
-                RmPlan::SkipAbsent => (
-                    false,
-                    "skipped: container absent at teardown".to_string(),
-                ),
-                RmPlan::ById(id) => run_rm(&id),
-                RmPlan::Withhold => {
+                is_orphan_unit,
+                classified_id.as_deref(),
+                unit,
+                &fresh,
+            ) {
+                ScopedDecision::Proceed(rm) => Some(rm),
+                ScopedDecision::Withhold => {
                     operation_log::record_gc_scan(
                         op,
-                        "withheld-rm-identity",
+                        "withheld-teardown-identity",
                         &format!(
-                            "{name} container identity changed before rm"
+                            "{name} identity unreadable or changed before teardown"
                         ),
                     );
                     evidence_incomplete = true;
                     continue;
                 },
             }
+        } else {
+            None
+        };
+        if systemd {
+            let parent = op.as_ref().map(|op| op.id().to_string());
+            teardown_inner_with_parent(&name, &sid, parent.as_deref())?;
+        }
+        // The container removal binds the destructive command to
+        // the verified selection: absent targets need no rm,
+        // present targets go by immutable id only. Unscoped
+        // runs keep `rm -f` by name exactly as before.
+        let (rm_ok, rm_stderr) = match scoped_rm {
+            Some(ScopedRm::SkipAbsent) => {
+                (false, "skipped: container absent at teardown".to_string())
+            },
+            Some(ScopedRm::ById(id)) => run_rm(&id),
+            None => run_rm(&name),
         };
         if rm_ok || is_orphan_unit {
             reaped.push(name.clone());
