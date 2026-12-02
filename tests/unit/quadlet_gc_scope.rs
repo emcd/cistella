@@ -9,9 +9,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cistella::isolators::quadlet_gc::{
-    GC_SCOPE_ENV, classify_candidate, parse_gc_scope, scope_allows,
-    scope_from_env, scope_permits_reap,
+use cistella::attestation::{Attestation, Incarnation};
+use cistella::isolators::quadlet_gc::classify_candidate;
+use cistella::isolators::quadlet_gc_scope::{
+    GC_SCOPE_ENV, LabelObservation, RmPlan, mutation_identity_verified,
+    observe_container_label, parse_gc_scope, parse_inspect_identity,
+    parse_inspect_label, plan_container_removal, quadlet_unit_candidates,
+    read_unit_label, scope_allows, scope_from_env, scope_permits_reap,
+    show_evidence_complete, unresolved_live_possible,
 };
 
 fn set(names: &[&str]) -> HashSet<String> {
@@ -156,7 +161,6 @@ fn empty_scope_set_reaps_nothing() {
 
 #[test]
 fn unresolved_withholds_dependent_sweeps() {
-    use cistella::isolators::quadlet_gc::unresolved_live_possible;
     // Running container without a resolved identity: liveness
     // uncertain, sweeps must stand down.
     let unknown_live = classify_candidate(Some("running"), Ok(true), None, "");
@@ -191,7 +195,6 @@ fn unresolved_withholds_dependent_sweeps() {
 
 #[test]
 fn scoped_sweep_retains_out_of_scope_attestations() {
-    use cistella::attestation::{Attestation, Incarnation};
     fn sample(session: &str) -> Attestation {
         Attestation {
             session_id: session.to_string(),
@@ -234,7 +237,6 @@ fn scoped_sweep_retains_out_of_scope_attestations() {
 
 #[test]
 fn incomplete_show_never_defaults_to_reapable() {
-    use cistella::isolators::quadlet_gc::show_evidence_complete;
     use std::collections::HashMap;
     let mut full = HashMap::new();
     full.insert("LoadState".to_string(), "inactive".to_string());
@@ -278,7 +280,6 @@ fn incomplete_show_never_defaults_to_reapable() {
 
 #[test]
 fn incomplete_enumeration_marks_evidence() {
-    use cistella::isolators::quadlet_gc::quadlet_unit_candidates;
     // Missing root reads as incomplete, not empty-and-fine.
     let (names, incomplete) = quadlet_unit_candidates(Some(
         std::path::Path::new("/definitely/not/here/cistella-test"),
@@ -307,9 +308,6 @@ fn incomplete_enumeration_marks_evidence() {
 #[test]
 fn mutation_requires_compatible_identity() {
     use LabelObservation::{Absent, Labeled, Unresolved};
-    use cistella::isolators::quadlet_gc::{
-        LabelObservation, mutation_identity_verified,
-    };
     let labeled = |s: &str| Labeled(s.to_string());
     // Matching surfaces proceed.
     assert!(mutation_identity_verified("aaa", labeled("aaa"), Absent));
@@ -342,7 +340,6 @@ fn mutation_requires_compatible_identity() {
 #[test]
 fn unit_reader_distinguishes_absence_from_unresolved() {
     use LabelObservation::{Absent, Labeled, Unresolved};
-    use cistella::isolators::quadlet_gc::{LabelObservation, read_unit_label};
     let dir = tempfile::tempdir().expect("tmpdir");
     // Missing path is positive absence.
     assert!(matches!(
@@ -396,9 +393,6 @@ fn unit_reader_distinguishes_absence_from_unresolved() {
 #[test]
 fn container_reader_pins_observation_paths() {
     use LabelObservation::{Absent, Labeled, Unresolved};
-    use cistella::isolators::quadlet_gc::{
-        LabelObservation, observe_container_label, parse_inspect_label,
-    };
     // Label rendering: blank and missing markers are unreadable.
     assert_eq!(parse_inspect_label("abc123\n"), Some("abc123".to_string()));
     assert_eq!(parse_inspect_label("  \n"), None);
@@ -418,4 +412,77 @@ fn container_reader_pins_observation_paths() {
         observe_container_label(Some(true), None),
         Unresolved
     ));
+}
+
+#[test]
+fn inspect_identity_parses_id_and_label() {
+    let (id, label) = parse_inspect_identity(
+        "deadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00d aaa\n",
+    );
+    assert_eq!(
+        id.as_deref(),
+        Some(
+            "deadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00d"
+        )
+    );
+    assert_eq!(label.as_deref(), Some("aaa"));
+    // Missing label marker parses to no label, id intact.
+    let (id, label) = parse_inspect_identity("deadbeef01 <no value>\n");
+    assert_eq!(id.as_deref(), Some("deadbeef01"));
+    assert_eq!(label, None);
+    // Empty rendering parses to nothing.
+    let (id, label) = parse_inspect_identity("\n");
+    assert_eq!(id, None);
+    assert_eq!(label, None);
+    // Empty id with a label never verifies: no immutable target.
+    let (id, label) = parse_inspect_identity("  \n");
+    assert_eq!(id, None);
+    assert_eq!(label, None);
+}
+
+#[test]
+fn scoped_rm_binds_command_to_selected_incarnation() {
+    // Proven absence needs no rm.
+    assert_eq!(
+        plan_container_removal(Some(false), None, None, "aaa"),
+        RmPlan::SkipAbsent
+    );
+    // Unknown existence withholds.
+    assert_eq!(
+        plan_container_removal(None, None, None, "aaa"),
+        RmPlan::Withhold
+    );
+    // Present with matching immutable id proceeds by id.
+    assert_eq!(
+        plan_container_removal(
+            Some(true),
+            Some("deadbeef01"),
+            Some("aaa"),
+            "aaa"
+        ),
+        RmPlan::ById("deadbeef01".to_string())
+    );
+    // Same-name replacement: withhold, do not rm by name.
+    assert_eq!(
+        plan_container_removal(
+            Some(true),
+            Some("deadbeef02"),
+            Some("bbb"),
+            "aaa"
+        ),
+        RmPlan::Withhold
+    );
+    // Present but unreadable, or missing id: withhold.
+    assert_eq!(
+        plan_container_removal(Some(true), Some("deadbeef01"), None, "aaa"),
+        RmPlan::Withhold
+    );
+    assert_eq!(
+        plan_container_removal(Some(true), None, Some("aaa"), "aaa"),
+        RmPlan::Withhold
+    );
+    assert_eq!(
+        plan_container_removal(Some(true), Some(""), Some("aaa"), "aaa"),
+        RmPlan::Withhold
+    );
 }

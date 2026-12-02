@@ -37,7 +37,7 @@ fn run_gc_isolated(
     state_home: Option<&std::path::Path>,
 ) -> std::process::Output {
     let mut cmd = spawn_cistella_cmd(home, &["gc"]);
-    cmd.env(cistella::isolators::quadlet_gc::GC_SCOPE_ENV, scope);
+    cmd.env(cistella::isolators::quadlet_gc_scope::GC_SCOPE_ENV, scope);
     if let Some(root) = state_home {
         cmd.env("XDG_STATE_HOME", root);
     }
