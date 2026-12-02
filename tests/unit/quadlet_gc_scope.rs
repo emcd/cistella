@@ -231,3 +231,74 @@ fn scoped_sweep_retains_out_of_scope_attestations() {
         .expect("out-of-scope attestation survives");
     assert_eq!(retained, out);
 }
+
+#[test]
+fn incomplete_show_never_defaults_to_reapable() {
+    use cistella::isolators::quadlet_gc::show_evidence_complete;
+    use std::collections::HashMap;
+    let mut full = HashMap::new();
+    full.insert("LoadState".to_string(), "inactive".to_string());
+    full.insert("ActiveState".to_string(), "inactive".to_string());
+    // File plus manager plus LoadState: evidence complete.
+    assert!(show_evidence_complete(true, true, &Some(full)));
+    // Failed or partial show despite the unit file: incomplete.
+    assert!(!show_evidence_complete(true, true, &Some(HashMap::new())));
+    assert!(!show_evidence_complete(true, true, &None));
+    // Nothing attempted: complete by vacuity.
+    assert!(show_evidence_complete(false, true, &None));
+    assert!(show_evidence_complete(true, false, &None));
+    assert!(show_evidence_complete(false, false, &None));
+}
+
+#[test]
+fn incomplete_enumeration_marks_evidence() {
+    use cistella::isolators::quadlet_gc::quadlet_unit_candidates;
+    // Missing root reads as incomplete, not empty-and-fine.
+    let (names, incomplete) = quadlet_unit_candidates(Some(
+        std::path::Path::new("/definitely/not/here/cistella-test"),
+    ));
+    assert!(names.is_empty());
+    assert!(incomplete, "missing dir must flag incomplete");
+    // Populated root: cistella units listed, others skipped,
+    // evidence complete.
+    let dir = tempfile::tempdir().expect("tmpdir");
+    std::fs::write(dir.path().join("cistella-aaa.container"), "[Unit]\n")
+        .expect("plant unit");
+    std::fs::write(dir.path().join("other.txt"), "junk").expect("plant");
+    std::fs::write(dir.path().join("cistella-noext"), "junk").expect("plant");
+    let (names, incomplete) = quadlet_unit_candidates(Some(dir.path()));
+    assert!(!incomplete, "readable dir is complete");
+    assert_eq!(
+        names,
+        std::collections::HashSet::from(["cistella-aaa".to_string()])
+    );
+}
+
+#[test]
+fn mutation_requires_compatible_identity() {
+    use cistella::isolators::quadlet_gc::mutation_identity_compatible;
+    // Matching surfaces proceed.
+    assert!(mutation_identity_compatible("aaa", Some("aaa"), None));
+    assert!(mutation_identity_compatible("aaa", None, Some("aaa")));
+    assert!(mutation_identity_compatible(
+        "aaa",
+        Some("aaa"),
+        Some("aaa")
+    ));
+    // Benign same-name mismatch: unit file names another
+    // session than the classified one — withhold, do not reap.
+    assert!(!mutation_identity_compatible("aaa", Some("bbb"), None));
+    assert!(!mutation_identity_compatible("aaa", None, Some("bbb")));
+    assert!(!mutation_identity_compatible(
+        "aaa",
+        Some("aaa"),
+        Some("bbb")
+    ));
+    // Absent surfaces impose nothing; legacy unattributable
+    // candidates keep legacy behavior.
+    assert!(mutation_identity_compatible("aaa", None, None));
+    assert!(mutation_identity_compatible("", None, None));
+    // Present-but-unlabeled against a resolved sid withholds:
+    // the label check cannot confirm identity.
+    assert!(!mutation_identity_compatible("aaa", Some(""), None));
+}

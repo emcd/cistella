@@ -74,6 +74,57 @@ pub fn scope_allows(
     }
 }
 
+/// Enumerates Quadlet unit candidates from a directory root:
+/// candidate names plus whether enumeration was complete.
+/// Missing/unreadable roots and entry errors mark the evidence
+/// incomplete rather than silently yielding fewer names. Pure
+/// over the injected root so unit tests pin it with tempdirs.
+pub fn quadlet_unit_candidates(
+    dir: Option<&std::path::Path>,
+) -> (std::collections::HashSet<String>, bool) {
+    let mut names = std::collections::HashSet::new();
+    let Some(dir) = dir else {
+        return (names, false);
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return (names, true),
+    };
+    let mut listed = Vec::new();
+    let mut incomplete = false;
+    for e in entries {
+        match e {
+            Ok(entry) => listed.push(entry),
+            Err(_) => incomplete = true,
+        }
+    }
+    for e in listed {
+        let fname = e.file_name().to_string_lossy().to_string();
+        if fname.starts_with("cistella-") && fname.ends_with(".container") {
+            names.insert(fname.trim_end_matches(".container").to_string());
+        }
+    }
+    (names, incomplete)
+}
+
+/// Whether a unit-properties query left manager evidence
+/// complete: no unit file or no manager means nothing was
+/// attempted (complete by vacuity); otherwise the map must
+/// carry LoadState, or the classification defaults below would
+/// invent state. Pure for unit tests.
+#[must_use]
+pub fn show_evidence_complete(
+    unit_file_present: bool,
+    systemd_managed: bool,
+    props: &Option<std::collections::HashMap<String, String>>,
+) -> bool {
+    if !unit_file_present || !systemd_managed {
+        return true;
+    }
+    props
+        .as_ref()
+        .is_some_and(|map| map.contains_key("LoadState"))
+}
 /// Whether a classified candidate may proceed to teardown
 /// under scope: the classification must select reaping AND, for
 /// scoped runs, the session must be positively identified as a
@@ -93,6 +144,70 @@ pub fn scope_permits_reap(
         return false;
     }
     scope_allows(scope, sid)
+}
+
+/// Whether the mutation targets still carry the classified
+/// identity: every PRESENT identity surface must name the
+/// classified session. Absent surfaces impose nothing (the
+/// teardown tolerates absence); a present label naming another
+/// session — a same-name replacement that arrived between
+/// classify and mutate — withholds the mutation instead of
+/// acting by mutable name. Pure over injected observations so
+/// unit tests pin it without a backend.
+#[must_use]
+pub fn mutation_identity_compatible(
+    sid: &str,
+    unit_label: Option<&str>,
+    container_label: Option<&str>,
+) -> bool {
+    if let Some(label) = unit_label
+        && label != sid
+    {
+        return false;
+    }
+    if let Some(label) = container_label
+        && label != sid
+    {
+        return false;
+    }
+    true
+}
+
+/// Re-reads the unit file's session label for a mutation
+/// target: `None` when the file is absent, unreadable, or
+/// carries no id label (no constraint either way — absence is
+/// handled by the teardown itself).
+fn current_unit_label(name: &str) -> Option<String> {
+    let dir = quadlet_dir()?;
+    let path = dir.join(format!("{name}.container"));
+    if !path.exists() {
+        return None;
+    }
+    unit_file_label(&path, LABEL_ID).ok().flatten()
+}
+
+/// Re-reads the live container's session label for a mutation
+/// target: `None` when the container is absent, uninspectable,
+/// or unlabeled.
+fn current_container_label(name: &str) -> Option<String> {
+    let out = Command::new("podman")
+        .args([
+            "inspect",
+            "--format",
+            &format!("{{{{index .Config.Labels \"{LABEL_ID}\"}}}}"),
+            name,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let label = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if label.is_empty() || label.starts_with('<') {
+        None
+    } else {
+        Some(label)
+    }
 }
 
 /// Whether this classification leaves liveness uncertain in a
@@ -360,21 +475,14 @@ fn gc_exited_locked_inner(
     // suite-wide scan; an explicit empty or unreadable value
     // matches nothing rather than widening.
     let scope = scope_from_env(std::env::var_os(GC_SCOPE_ENV).as_deref());
-    // Enumerate candidates from both sources: unit files + podman ps
+    // Enumerate candidates from both sources: unit files + podman ps.
+    // Directory or entry read errors are tracked, not swallowed:
+    // under scope they withhold dependent sweeps (below) instead
+    // of letting an incomplete enumeration read as absence.
     let mut candidates = ps_candidate_names(op, "podman")?;
-    // From Quadlet unit directory (orphaned files invisible to ps due to --rm)
-    if let Some(dir) = quadlet_dir()
-        && let Ok(entries) = std::fs::read_dir(&dir)
-    {
-        for e in entries.flatten() {
-            let fname = e.file_name().to_string_lossy().to_string();
-            if fname.starts_with("cistella-") && fname.ends_with(".container")
-            {
-                let cname = fname.trim_end_matches(".container").to_string();
-                candidates.insert(cname);
-            }
-        }
-    }
+    let (unit_candidates, unit_dir_incomplete) =
+        quadlet_unit_candidates(quadlet_dir().as_deref());
+    candidates.extend(unit_candidates);
     // Phase 1: classify every candidate before mutating anything. Any
     // inspect/exists failure aborts here with zero teardowns, so "fail
     // closed on any inspect error" holds regardless of HashSet order.
@@ -392,11 +500,18 @@ fn gc_exited_locked_inner(
         std::collections::HashSet::new();
     // Unresolved candidates: liveness knowledge is incomplete,
     // and the missing id could belong to a live session the
-    // sweeps below would then treat as absence.
+    // sweeps below would then treat as absence. Same for
+    // incomplete directory or manager evidence: never default
+    // the unknown to reapable or sweepable under scope.
     let mut unresolved_present = false;
+    // Incomplete directory or manager evidence: never default
+    // the unknown to reapable or sweepable under scope. Seeded
+    // from enumeration; the classify loop and phase 2 add more.
+    let mut evidence_incomplete = unit_dir_incomplete;
     let mut ordered: Vec<String> = candidates.into_iter().collect();
     ordered.sort();
     for name in ordered {
+        let mut unit_file_present = false;
         // Absence primitive is `podman container exists`: exit 0 present,
         // exit 1 absent, anything else a typed error that reaps nothing.
         // A failed `inspect` alone must never read as absence (fail closed).
@@ -453,6 +568,7 @@ fn gc_exited_locked_inner(
                         if let Some(dir) = quadlet_dir() {
                             let path = dir.join(format!("{name}.container"));
                             if path.exists() {
+                                unit_file_present = true;
                                 if sid.is_empty() {
                                     sid = unit_file_label(&path, LABEL_ID)
                                         .ok()
@@ -501,6 +617,17 @@ fn gc_exited_locked_inner(
             unit_props.as_ref(),
             &sid,
         );
+        // Incomplete manager evidence must never default to
+        // reapable state: a failed or partial `show` leaves the
+        // map without LoadState even though the unit file exists.
+        // Scoped runs refuse the candidate outright and withhold
+        // dependent sweeps; unscoped runs keep legacy behavior.
+        if scope.is_some()
+            && !show_evidence_complete(unit_file_present, systemd, &unit_props)
+        {
+            evidence_incomplete = true;
+            continue;
+        }
         // Scoped runs skip demonstrably foreign candidates: a
         // resolved session id outside the scope gets no classify
         // record, no reap, no live-set entry. Uncertain identity
@@ -580,6 +707,26 @@ fn gc_exited_locked_inner(
     // parent link. Recomputed per iteration because `op` moves
     // across the scoped call boundary below.
     for (name, sid, is_orphan_unit) in to_reap {
+        // Mutation-time identity: re-resolve both surfaces and
+        // require compatibility with the classified session. A
+        // same-name replacement that arrived between classify and
+        // mutate withholds the mutation instead of acting by
+        // mutable name — unit teardown and container removal
+        // alike. The creation lock is the existing mutual
+        // exclusion; this check is consistency, not a sandbox.
+        if !mutation_identity_compatible(
+            &sid,
+            current_unit_label(&name).as_deref(),
+            current_container_label(&name).as_deref(),
+        ) {
+            operation_log::record_gc_scan(
+                op,
+                "withheld-identity-changed",
+                &format!("{name} identity changed before teardown"),
+            );
+            evidence_incomplete = true;
+            continue;
+        }
         if systemd {
             let parent = op.as_ref().map(|op| op.id().to_string());
             teardown_inner_with_parent(&name, &sid, parent.as_deref())?;
@@ -607,17 +754,26 @@ fn gc_exited_locked_inner(
     // so sessions absent from the live set are dead — orphans with
     // live leases or live guest groups still skip inside. Under
     // scope only the run's own sessions are eligible; anything
-    // else stays for its owner. When a present-but-unresolved
-    // candidate leaves liveness knowledge incomplete, the sweeps
-    // are withheld outright instead of reading that absence as
-    // death (unit reaps above already required positive
-    // identity, so they are unaffected).
-    let sweeps_permitted = scope.is_none() || !unresolved_present;
+    // else stays for its owner. When liveness knowledge is
+    // incomplete — unresolved identities, incomplete
+    // directory/manager evidence, or a mutation withheld on
+    // changed identity — the sweeps stand down outright instead
+    // of reading that absence as death (unit reaps above already
+    // required positive identity, so they are unaffected).
+    let sweeps_permitted =
+        scope.is_none() || !(unresolved_present || evidence_incomplete);
     if !sweeps_permitted {
+        let mut reasons = Vec::new();
+        if unresolved_present {
+            reasons.push("unresolved session identity");
+        }
+        if evidence_incomplete {
+            reasons.push("incomplete directory/manager evidence");
+        }
         operation_log::record_gc_scan(
             op,
-            "withheld-unresolved-live",
-            "dependent sweeps withheld: unresolved session identity",
+            "withheld-uncertain-evidence",
+            &format!("dependent sweeps withheld: {}", reasons.join(", ")),
         );
     }
     let tmpdir_reaped = if sweeps_permitted {
