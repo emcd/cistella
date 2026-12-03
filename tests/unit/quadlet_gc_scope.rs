@@ -13,10 +13,10 @@ use cistella::attestation::{Attestation, Incarnation};
 use cistella::isolators::quadlet_gc::classify_candidate;
 use cistella::isolators::quadlet_gc_scope::{
     FreshContainer, GC_SCOPE_ENV, LabelObservation, ScopedDecision, ScopedRm,
-    decide_scoped_teardown, is_full_container_id, parse_gc_scope,
-    parse_inspect_full, quadlet_unit_candidates, read_unit_label,
-    scope_allows, scope_from_env, scope_permits_reap, show_evidence_complete,
-    unresolved_live_possible,
+    decide_scoped_teardown, failed_scoped_removal_withholds_sweeps,
+    is_full_container_id, parse_gc_scope, parse_inspect_full,
+    quadlet_unit_candidates, read_unit_label, scope_allows, scope_from_env,
+    scope_permits_reap, show_evidence_complete, unresolved_live_possible,
 };
 
 fn set(names: &[&str]) -> HashSet<String> {
@@ -559,4 +559,26 @@ fn scoped_teardown_binds_verified_identity_only() {
         decide_scoped_teardown("aaa", false, None, labeled_a, &present_a),
         ScopedDecision::Withhold
     );
+}
+
+#[test]
+fn failed_scoped_byid_removal_withholds_sweeps() {
+    let full_a =
+        "deadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00d";
+    let by_id = ScopedRm::ById(full_a.to_string());
+    // Production outcome: a failed scoped `ById` removal leaves
+    // absence unconfirmed, so the dependent sweeps withhold.
+    assert!(failed_scoped_removal_withholds_sweeps(Some(&by_id), false));
+    // A confirmed removal withholds nothing.
+    assert!(!failed_scoped_removal_withholds_sweeps(Some(&by_id), true));
+    // Skip-absent needs no removal: its `rm_ok=false` is the
+    // proven-absent path, never a failure.
+    assert!(!failed_scoped_removal_withholds_sweeps(
+        Some(&ScopedRm::SkipAbsent),
+        false
+    ));
+    // Legacy unset runs keep their own behavior: no sweep
+    // withholding from this helper either way.
+    assert!(!failed_scoped_removal_withholds_sweeps(None, false));
+    assert!(!failed_scoped_removal_withholds_sweeps(None, true));
 }

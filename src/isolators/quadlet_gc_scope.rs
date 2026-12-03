@@ -339,6 +339,20 @@ pub fn decide_scoped_teardown(
     }
 }
 
+/// Whether a scoped removal outcome leaves absence unconfirmed:
+/// a failed `ById` removal proves nothing about the container,
+/// so the dependent sweeps withhold. Skip-absent needs no
+/// removal and legacy unset runs keep their own behavior —
+/// neither withholds here. Pure over the production outcome so
+/// unit tests pin it without a backend.
+#[must_use]
+pub fn failed_scoped_removal_withholds_sweeps(
+    rm: Option<&ScopedRm>,
+    rm_ok: bool,
+) -> bool {
+    matches!(rm, Some(ScopedRm::ById(_))) && !rm_ok
+}
+
 /// Parses one `inspect --format "{{.Id}} {{.State.Status}}
 /// {{index ...}}"` rendering into the immutable container id,
 /// the backend status, and the parsed session label. Pure so

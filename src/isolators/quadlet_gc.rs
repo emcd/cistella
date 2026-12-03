@@ -13,9 +13,10 @@ use crate::isolators::quadlet::{
 };
 use crate::isolators::quadlet_gc_scope::{
     GC_SCOPE_ENV, LabelObservation, ScopedDecision, ScopedRm,
-    decide_scoped_teardown, quadlet_unit_candidates, read_unit_label,
-    reinspect_container, run_rm, scope_allows, scope_from_env,
-    scope_permits_reap, show_evidence_complete, unresolved_live_possible,
+    decide_scoped_teardown, failed_scoped_removal_withholds_sweeps,
+    quadlet_unit_candidates, read_unit_label, reinspect_container, run_rm,
+    scope_allows, scope_from_env, scope_permits_reap, show_evidence_complete,
+    unresolved_live_possible,
 };
 use crate::lock::LockGuard;
 use crate::operation_log;
@@ -592,13 +593,27 @@ fn gc_exited_locked_inner(
         // the verified selection: absent targets need no rm,
         // present targets go by immutable id only. Unscoped
         // runs keep `rm -f` by name exactly as before.
-        let (rm_ok, rm_stderr) = match scoped_rm {
+        let (rm_ok, rm_stderr) = match &scoped_rm {
             Some(ScopedRm::SkipAbsent) => {
                 (false, "skipped: container absent at teardown".to_string())
             },
-            Some(ScopedRm::ById(id)) => run_rm(&id),
+            Some(ScopedRm::ById(id)) => run_rm(id),
             None => run_rm(&name),
         };
+        // A failed scoped `ById` removal proves nothing about
+        // the container, so the dependent sweeps withhold rather
+        // than reading its absence as death. Skip-absent and
+        // legacy unset outcomes never withhold here.
+        if failed_scoped_removal_withholds_sweeps(scoped_rm.as_ref(), rm_ok) {
+            operation_log::record_gc_scan(
+                op,
+                "withheld-rm-unconfirmed",
+                &format!(
+                    "{name} scoped removal unconfirmed; dependent sweeps withheld"
+                ),
+            );
+            evidence_incomplete = true;
+        }
         if rm_ok || is_orphan_unit {
             reaped.push(name.clone());
         }
