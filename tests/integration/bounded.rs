@@ -131,7 +131,10 @@ impl fmt::Display for BoundedRunError {
 /// replaces on bounded paths). Cuts BYTES first (byte slicing never
 /// panics), then lossy-converts: a multibyte codepoint straddling
 /// the cut renders as U+FFFD, never panics inside `str` indexing.
-fn label_partial(bytes: &[u8]) -> String {
+/// Public so live-test helpers can retain bounded child streams
+/// in test output (shown by the runner on failure) instead of
+/// discarding exit-0 evidence a later assertion needs.
+pub fn label_partial(bytes: &[u8]) -> String {
     const SHOW: usize = 8192;
     if bytes.len() <= SHOW {
         return String::from_utf8_lossy(bytes).to_string();
