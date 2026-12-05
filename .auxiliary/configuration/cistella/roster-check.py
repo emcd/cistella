@@ -524,6 +524,11 @@ def check_workflow_identities(text):
     jobs = split_workflow_jobs(text)
     if "test" not in jobs:
         fail("workflow identity: no required `test` job found")
+    if "isolation" not in jobs:
+        fail(
+            "workflow identity: no `isolation` job found (the "
+            "exclusive lane must execute the isolated selection)"
+        )
     test_block = jobs["test"]
     # Job-level `if:` lives before any step.
     head = test_block.split("steps:")[0] if "steps:" in test_block else test_block
@@ -602,6 +607,39 @@ def check_workflow_identities(text):
                         "an expression directly into shell source (bind it "
                         "through step `env` and quote the argument)"
                     )
+    if "roster" in jobs:
+        # Producer-to-consumer: every needs.roster.outputs.X
+        # binding in any job must resolve to a declared `roster`
+        # job output, so a generated filter cannot be consumed
+        # without being produced.
+        roster_head = (
+            jobs["roster"].split("steps:")[0]
+            if "steps:" in jobs["roster"]
+            else jobs["roster"]
+        )
+        produced = set()
+        in_outputs = False
+        for ln in roster_head.splitlines():
+            if re.match(r"^    outputs:\s*$", ln):
+                in_outputs = True
+                continue
+            if in_outputs:
+                m = re.match(r"^      (\w+)\s*:", ln)
+                if m:
+                    produced.add(m.group(1))
+                elif ln.strip():
+                    in_outputs = False
+        consumed = set()
+        for _other, block in jobs.items():
+            for _name, step in workflow_steps(block):
+                for _var, expr in step_env_bindings(step).items():
+                    consumed.update(re.findall(r"needs\.roster\.outputs\.(\w+)", expr))
+        missing = sorted(consumed - produced)
+        if missing:
+            fail(
+                "workflow identity: jobs consume roster outputs "
+                f"the `roster` job never produces: {missing}"
+            )
     if "audit" in jobs:
         audit_block = jobs["audit"]
         audit_head = (
@@ -653,6 +691,20 @@ def check_workflow_identities(text):
                 "workflow identity: `isolation` job references a manual "
                 "input (the lane always runs the full isolated set)"
             )
+        lane_env_found = False
+        for _name, step in workflow_steps(isolation_block):
+            for ln in step.splitlines():
+                if re.match(
+                    r"^\s*CISTELLA_ISOLATION_LANE\s*:",
+                    ln.split("#", 1)[0],
+                ):
+                    lane_env_found = True
+        if not lane_env_found:
+            fail(
+                "workflow identity: `isolation` job never sets "
+                "CISTELLA_ISOLATION_LANE (the lane must fail on no "
+                "execution instead of soft-skipping)"
+            )
         bound_isolation_found = False
         for _name, step in workflow_steps(isolation_block):
             bindings = step_env_bindings(step)
@@ -669,6 +721,7 @@ def check_workflow_identities(text):
                         r"\s+--config-file\s+\S+"
                         r"\s+-P\s+live\s+--run-ignored=all"
                         r"\s+-E\s+\"\$" + var + r"\""
+                        r"\s+--success-output=immediate"
                         r"\s+2>&1\s*\|\s*tee\s+isolation\.log\s*$",
                         ln,
                     ) or re.search(
@@ -677,6 +730,7 @@ def check_workflow_identities(text):
                         r"\s+--config-file\s+\S+"
                         r"\s+-P\s+live\s+--run-ignored=all"
                         r"\s+-E\s+\"\$\{" + var + r"\}\""
+                        r"\s+--success-output=immediate"
                         r"\s+2>&1\s*\|\s*tee\s+isolation\.log\s*$",
                         ln,
                     ):
@@ -1504,6 +1558,11 @@ on:
 jobs:
   roster:
     runs-on: ubuntu-latest
+    outputs:
+      inclusion: ${{ steps.filters.outputs.inclusion }}
+      isolation: ${{ steps.filters.outputs.isolation }}
+      exclusion: ${{ steps.filters.outputs.exclusion }}
+      empty: ${{ steps.filters.outputs.empty }}
     steps:
       - name: Prove roster accounting
         env:
@@ -1534,8 +1593,9 @@ jobs:
       - name: Test (isolation lane)
         env:
           ROSTER_ISOLATION: ${{ needs.roster.outputs.isolation }}
+          CISTELLA_ISOLATION_LANE: '1'
         run: |
-          cargo nextest run --release --locked --config-file .auxiliary/configuration/nextest.toml -P live --run-ignored=all -E "$ROSTER_ISOLATION" 2>&1 | tee isolation.log
+          cargo nextest run --release --locked --config-file .auxiliary/configuration/nextest.toml -P live --run-ignored=all -E "$ROSTER_ISOLATION" --success-output=immediate 2>&1 | tee isolation.log
   audit:
     if: inputs.full_audit == true
     runs-on: ubuntu-latest
@@ -1553,7 +1613,7 @@ jobs:
         "workflow-isolation-references-input",
         lambda: check_workflow_identities(
             GOOD_WORKFLOW.replace(
-                'cargo nextest run --release --locked --config-file .auxiliary/configuration/nextest.toml -P live --run-ignored=all -E "$ROSTER_ISOLATION"',
+                'cargo nextest run --release --locked --config-file .auxiliary/configuration/nextest.toml -P live --run-ignored=all -E "$ROSTER_ISOLATION" --success-output=immediate',
                 "cargo nextest run --release --config-file .auxiliary/configuration/nextest.toml -E '( inputs.filter )' 2>&1 | tee isolation.log",
             )
         ),
@@ -1564,7 +1624,7 @@ jobs:
         "workflow-isolation-wrong-selection",
         lambda: check_workflow_identities(
             GOOD_WORKFLOW.replace(
-                'cargo nextest run --release --locked --config-file .auxiliary/configuration/nextest.toml -P live --run-ignored=all -E "$ROSTER_ISOLATION"',
+                'cargo nextest run --release --locked --config-file .auxiliary/configuration/nextest.toml -P live --run-ignored=all -E "$ROSTER_ISOLATION" --success-output=immediate',
                 "cargo nextest run -E 'something-else' 2>&1 | tee isolation.log",
             )
         ),
@@ -1581,6 +1641,28 @@ jobs:
         ),
         False,
         "check name collides",
+    )
+    check(
+        "workflow-isolation-missing-output",
+        lambda: check_workflow_identities(
+            GOOD_WORKFLOW.replace(
+                "      isolation: ${{ steps.filters.outputs.isolation }}\n",
+                "",
+            )
+        ),
+        False,
+        "never produces",
+    )
+    check(
+        "workflow-isolation-no-lane-env",
+        lambda: check_workflow_identities(
+            GOOD_WORKFLOW.replace(
+                "          CISTELLA_ISOLATION_LANE: '1'\n",
+                "",
+            )
+        ),
+        False,
+        "never sets",
     )
     check(
         "workflow-required-references-filter",
@@ -1811,7 +1893,7 @@ jobs:
             if ln.startswith("  diagnostic:"):
                 skip = True
                 continue
-            if skip and ln.startswith("  audit:"):
+            if skip and re.match(r"^  [A-Za-z_/-]+:\s*$", ln):
                 skip = False
             if not skip:
                 out.append(ln)
