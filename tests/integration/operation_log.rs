@@ -150,10 +150,85 @@ fn plant_orphan(home: &str, tag: &str) -> String {
     id
 }
 
+/// Finds the one gc operation whose reap-orphan-unit classify
+/// set is exactly the expected sessions, and asserts each one
+/// carries a reap record plus a success terminal in that same
+/// log. Binding the receipt to the invoked gc — rather than to
+/// any log naming the session — keeps a foreign gc's receipt
+/// from satisfying this test: only the op that classified
+/// exactly this set counts. Returns the gc operation id so the
+/// caller can correlate the nested teardown it triggered.
+fn assert_gc_op_reaps_exactly(expected: &[&str]) -> String {
+    use std::collections::HashSet;
+    let root = cistella::operation_log::log_root();
+    let listing = std::fs::read_dir(&root).expect("log root readable");
+    let wanted: HashSet<&str> = expected.iter().copied().collect();
+    let mut found = Vec::new();
+    for entry in listing.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !cistella::operation_log::op_id_valid(&name) {
+            continue;
+        }
+        let read = match cistella::operation_log::read_operation(&entry.path())
+        {
+            Ok(read) => read,
+            Err(_) => continue,
+        };
+        let mut classified = HashSet::new();
+        let mut reaped = HashSet::new();
+        let mut terminal_ok = false;
+        for record in &read.records {
+            match record.get("phase").and_then(|v| v.as_str()) {
+                Some("classify") => {
+                    let sid = record
+                        .get("sid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let decision = record
+                        .get("decision")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if decision == "reap-orphan-unit" {
+                        classified.insert(sid);
+                    }
+                },
+                Some("reap") => {
+                    let sid = record
+                        .get("sid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    reaped.insert(sid);
+                },
+                _ => {},
+            }
+            if record.get("kind").and_then(|v| v.as_str()) == Some("terminal")
+            {
+                terminal_ok = record.get("outcome").and_then(|v| v.as_str())
+                    == Some("success");
+            }
+        }
+        if classified == wanted
+            && wanted.iter().all(|sid| reaped.contains(sid))
+            && terminal_ok
+        {
+            found.push(name);
+        }
+    }
+    assert!(
+        found.len() == 1,
+        "exactly one gc op reaps {expected:?}, found {}",
+        found.len()
+    );
+    found.pop().expect("exactly one bound gc op")
+}
+
 /// Finds any gc operation log naming this session in a classify
 /// record, and asserts the reap decision plus a success terminal
 /// in the same log. Returns the gc operation id so the caller can
-/// correlate the nested teardown it triggered.
+/// correlate the nested teardown it triggered. This credits any
+/// log naming the session — including a foreign gc's receipt —
+/// so it stays only where the contract is reconstruction
+/// tolerance, never where the reaper's identity matters.
 fn assert_gc_logged_reap(id: &str) -> String {
     let root = cistella::operation_log::log_root();
     let mut found = String::new();
@@ -570,8 +645,8 @@ fn gc_scope_isolates_stable_orphans() {
         !unit_path(&home, &sibling_shared).exists(),
         "shared sibling gc removes its own fixture"
     );
-    let shared_gc = assert_gc_logged_reap(&victim_shared);
-    assert_gc_logged_reap(&sibling_shared);
+    let shared_gc =
+        assert_gc_op_reaps_exactly(&[&victim_shared, &sibling_shared]);
     assert_teardown_logged_reload(
         &shared_gc,
         &victim_shared,
@@ -589,6 +664,15 @@ fn gc_scope_isolates_stable_orphans() {
     assert!(
         out.status.success(),
         "isolated sibling gc: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The receipt-less shape is only exercised when the log
+    // failure is proven in-stream: a silent pass here would
+    // leave the arm's premise unobserved.
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("operation log unavailable"),
+        "sibling gc proves its log failure in-stream: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
@@ -612,7 +696,7 @@ fn gc_scope_isolates_stable_orphans() {
         !unit_path(&home, &victim).exists(),
         "owning gc reaps its orphan"
     );
-    let gc_id = assert_gc_logged_reap(&victim);
+    let gc_id = assert_gc_op_reaps_exactly(&[&victim]);
     assert_teardown_logged_reload(
         &gc_id,
         &victim,
