@@ -54,13 +54,27 @@ fn run_gc_isolated(
     out
 }
 
+/// Whether a log-root read error means "no ambient records":
+/// only a missing directory reads as absence — on a fresh
+/// exclusive seat no logged invocation ever touched the ambient
+/// root. Every other IO error still fails loudly instead of
+/// passing silently. Pure so the mapping is pinned without a
+/// backend.
+fn missing_dir_means_no_records(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
 /// Asserts no gc operation log classifies this session as a
 /// reap: the isolation boundary held and no sibling observed
 /// the fixture. Mirror of the reconstruction scan, expecting
 /// absence.
 fn assert_no_gc_logged_reap(id: &str) {
     let root = cistella::operation_log::log_root();
-    let listing = std::fs::read_dir(&root).expect("log root readable");
+    let listing = match std::fs::read_dir(&root) {
+        Ok(listing) => listing,
+        Err(error) if missing_dir_means_no_records(&error) => return,
+        Err(error) => panic!("log root unreadable: {error}"),
+    };
     for entry in listing.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if !cistella::operation_log::op_id_valid(&name) {
@@ -148,6 +162,69 @@ fn plant_orphan(home: &str, tag: &str) -> String {
     );
     assert!(path.exists(), "orphan unit present");
     id
+}
+
+/// Nests one gc invocation's state root under an explicit
+/// artifact directory: distinct per tag and session so the
+/// lane's invocations never share a root. Pure path layout so
+/// the artifact pin is backend-free.
+fn artifact_invocation_dir(
+    base: &std::path::Path,
+    tag: &str,
+    sid: &str,
+) -> std::path::PathBuf {
+    base.join(format!("{tag}-{sid}"))
+}
+
+/// Resolves one gc invocation's state root: under the lane's
+/// explicit artifact directory when set (persisted for upload),
+/// otherwise a local tempdir (auto-cleaned). The TempDir guard,
+/// when present, must outlive the gc run and every receipt
+/// assertion that reads the root.
+fn invocation_state_root(
+    tag: &str,
+    sid: &str,
+) -> (Option<tempfile::TempDir>, std::path::PathBuf) {
+    match std::env::var("CISTELLA_ISOLATION_ARTIFACTS") {
+        Ok(base) if !base.is_empty() => {
+            let dir =
+                artifact_invocation_dir(std::path::Path::new(&base), tag, sid);
+            std::fs::create_dir_all(&dir).expect("artifact state root exists");
+            (None, dir)
+        },
+        _ => {
+            let tmp = tempfile::TempDir::new().expect("gc state root");
+            let path = tmp.path().to_path_buf();
+            (Some(tmp), path)
+        },
+    }
+}
+
+#[test]
+fn missing_ambient_dir_reads_as_no_records() {
+    // Backend-free pin for the exclusive-seat absence check: a
+    // missing ambient log root means no ambient records, while
+    // any other IO error must still fail loudly.
+    assert!(missing_dir_means_no_records(&std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "gone"
+    )));
+    assert!(!missing_dir_means_no_records(&std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "denied"
+    )));
+}
+
+#[test]
+fn artifact_invocation_dir_nests_tag_and_session() {
+    assert_eq!(
+        artifact_invocation_dir(
+            std::path::Path::new("/artifacts"),
+            "shared",
+            "sess"
+        ),
+        std::path::PathBuf::from("/artifacts/shared-sess")
+    );
 }
 
 /// Finds, under one gc state root, the one gc operation whose
@@ -658,10 +735,13 @@ fn gc_scope_isolates_stable_orphans() {
     let scope = format!("{victim_shared},{sibling_shared}");
     // Private state root for this invocation: the receipt scan
     // below reads only what this gc wrote, so the bound op is
-    // the invoked gc by construction.
-    let shared_state = tempfile::TempDir::new().expect("gc state root");
-    let shared_logs = shared_state.path().join("cistella/logs");
-    let out = run_gc_isolated(&home, &scope, Some(shared_state.path()));
+    // the invoked gc by construction. Under the lane the root
+    // persists in the artifact directory for upload; locally it
+    // is a tempdir that cleans itself up.
+    let (_shared_keep, shared_root) =
+        invocation_state_root("shared", &victim_shared);
+    let shared_logs = shared_root.join("cistella/logs");
+    let out = run_gc_isolated(&home, &scope, Some(&shared_root));
     assert!(
         out.status.success(),
         "shared sibling gc: {}",
@@ -718,11 +798,11 @@ fn gc_scope_isolates_stable_orphans() {
     );
     assert_no_gc_logged_reap(&victim);
     // Owning gc, scoped to the victim, reaps with the full
-    // receipt chain intact, again under a private state root so
-    // the receipt is the invocation's own.
-    let owning_state = tempfile::TempDir::new().expect("gc state root");
-    let owning_logs = owning_state.path().join("cistella/logs");
-    let out = run_gc_isolated(&home, &victim, Some(owning_state.path()));
+    // receipt chain intact, again under a private root so the
+    // receipt is the invocation's own.
+    let (_owning_keep, owning_root) = invocation_state_root("owning", &victim);
+    let owning_logs = owning_root.join("cistella/logs");
+    let out = run_gc_isolated(&home, &victim, Some(&owning_root));
     assert!(
         out.status.success(),
         "owning gc: {}",
