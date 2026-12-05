@@ -54,13 +54,27 @@ fn run_gc_isolated(
     out
 }
 
+/// Whether a log-root read error means "no ambient records":
+/// only a missing directory reads as absence — on a fresh
+/// exclusive seat no logged invocation ever touched the ambient
+/// root. Every other IO error still fails loudly instead of
+/// passing silently. Pure so the mapping is pinned without a
+/// backend.
+fn missing_dir_means_no_records(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
 /// Asserts no gc operation log classifies this session as a
 /// reap: the isolation boundary held and no sibling observed
 /// the fixture. Mirror of the reconstruction scan, expecting
 /// absence.
 fn assert_no_gc_logged_reap(id: &str) {
     let root = cistella::operation_log::log_root();
-    let listing = std::fs::read_dir(&root).expect("log root readable");
+    let listing = match std::fs::read_dir(&root) {
+        Ok(listing) => listing,
+        Err(error) if missing_dir_means_no_records(&error) => return,
+        Err(error) => panic!("log root unreadable: {error}"),
+    };
     for entry in listing.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if !cistella::operation_log::op_id_valid(&name) {
@@ -150,10 +164,152 @@ fn plant_orphan(home: &str, tag: &str) -> String {
     id
 }
 
+/// Nests one gc invocation's state root under an explicit
+/// artifact directory: distinct per tag and session so the
+/// lane's invocations never share a root. Pure path layout so
+/// the artifact pin is backend-free.
+fn artifact_invocation_dir(
+    base: &std::path::Path,
+    tag: &str,
+    sid: &str,
+) -> std::path::PathBuf {
+    base.join(format!("{tag}-{sid}"))
+}
+
+/// Resolves one gc invocation's state root: under the lane's
+/// explicit artifact directory when set (persisted for upload),
+/// otherwise a local tempdir (auto-cleaned). The TempDir guard,
+/// when present, must outlive the gc run and every receipt
+/// assertion that reads the root.
+fn invocation_state_root(
+    tag: &str,
+    sid: &str,
+) -> (Option<tempfile::TempDir>, std::path::PathBuf) {
+    match std::env::var("CISTELLA_ISOLATION_ARTIFACTS") {
+        Ok(base) if !base.is_empty() => {
+            let dir =
+                artifact_invocation_dir(std::path::Path::new(&base), tag, sid);
+            std::fs::create_dir_all(&dir).expect("artifact state root exists");
+            (None, dir)
+        },
+        _ => {
+            let tmp = tempfile::TempDir::new().expect("gc state root");
+            let path = tmp.path().to_path_buf();
+            (Some(tmp), path)
+        },
+    }
+}
+
+#[test]
+fn missing_ambient_dir_reads_as_no_records() {
+    // Backend-free pin for the exclusive-seat absence check: a
+    // missing ambient log root means no ambient records, while
+    // any other IO error must still fail loudly.
+    assert!(missing_dir_means_no_records(&std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "gone"
+    )));
+    assert!(!missing_dir_means_no_records(&std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "denied"
+    )));
+}
+
+#[test]
+fn artifact_invocation_dir_nests_tag_and_session() {
+    assert_eq!(
+        artifact_invocation_dir(
+            std::path::Path::new("/artifacts"),
+            "shared",
+            "sess"
+        ),
+        std::path::PathBuf::from("/artifacts/shared-sess")
+    );
+}
+
+/// Finds, under one gc state root, the one gc operation whose
+/// reap-orphan-unit classify set is exactly the expected
+/// sessions, and asserts each one carries a reap record plus a
+/// success terminal in that same log. Scoping the scan to the
+/// invoked gc's own private root binds the receipt to the
+/// invocation itself — not to any log naming the session — so a
+/// foreign gc's receipt cannot satisfy this test: only the op
+/// that classified exactly this set counts. Returns the gc
+/// operation id so the caller can correlate the nested teardown
+/// it triggered.
+fn assert_gc_op_reaps_exactly(
+    root: &std::path::Path,
+    expected: &[&str],
+) -> String {
+    use std::collections::HashSet;
+    let listing = std::fs::read_dir(root).expect("gc state root readable");
+    let wanted: HashSet<&str> = expected.iter().copied().collect();
+    let mut found = Vec::new();
+    for entry in listing.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !cistella::operation_log::op_id_valid(&name) {
+            continue;
+        }
+        let read = match cistella::operation_log::read_operation(&entry.path())
+        {
+            Ok(read) => read,
+            Err(_) => continue,
+        };
+        let mut classified = HashSet::new();
+        let mut reaped = HashSet::new();
+        let mut terminal_ok = false;
+        for record in &read.records {
+            match record.get("phase").and_then(|v| v.as_str()) {
+                Some("classify") => {
+                    let sid = record
+                        .get("sid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let decision = record
+                        .get("decision")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if decision == "reap-orphan-unit" {
+                        classified.insert(sid);
+                    }
+                },
+                Some("reap") => {
+                    let sid = record
+                        .get("sid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    reaped.insert(sid);
+                },
+                _ => {},
+            }
+            if record.get("kind").and_then(|v| v.as_str()) == Some("terminal")
+            {
+                terminal_ok = record.get("outcome").and_then(|v| v.as_str())
+                    == Some("success");
+            }
+        }
+        if classified == wanted
+            && wanted.iter().all(|sid| reaped.contains(sid))
+            && terminal_ok
+        {
+            found.push(name);
+        }
+    }
+    assert!(
+        found.len() == 1,
+        "exactly one gc op reaps {expected:?}, found {}",
+        found.len()
+    );
+    found.pop().expect("exactly one bound gc op")
+}
+
 /// Finds any gc operation log naming this session in a classify
 /// record, and asserts the reap decision plus a success terminal
 /// in the same log. Returns the gc operation id so the caller can
-/// correlate the nested teardown it triggered.
+/// correlate the nested teardown it triggered. This credits any
+/// log naming the session — including a foreign gc's receipt —
+/// so it stays only where the contract is reconstruction
+/// tolerance, never where the reaper's identity matters.
 fn assert_gc_logged_reap(id: &str) -> String {
     let root = cistella::operation_log::log_root();
     let mut found = String::new();
@@ -242,10 +398,16 @@ fn teardown_targets(
 /// the actual unlink call rather than a pre-check. The teardown
 /// must name the expected session and container: a sibling gc's
 /// teardown for another session does not satisfy this receipt.
-fn assert_teardown_logged_reload(gc_id: &str, id: &str, container: &str) {
-    let root = cistella::operation_log::log_root();
+/// Only the invoked gc's own state root is scanned, so a linked
+/// teardown found there is the invocation's own child.
+fn assert_teardown_logged_reload(
+    root: &std::path::Path,
+    gc_id: &str,
+    id: &str,
+    container: &str,
+) {
     let mut found = false;
-    let listing = std::fs::read_dir(&root).expect("log root readable");
+    let listing = std::fs::read_dir(root).expect("gc state root readable");
     for entry in listing.flatten() {
         let read = match cistella::operation_log::read_operation(&entry.path())
         {
@@ -382,7 +544,12 @@ fn gc_operation_log_reconstructs_reap() {
     );
     assert!(!unit_path(&home, &id).exists(), "gc removes orphan unit");
     let gc_id = assert_gc_logged_reap(&id);
-    assert_teardown_logged_reload(&gc_id, &id, &container);
+    assert_teardown_logged_reload(
+        &cistella::operation_log::log_root(),
+        &gc_id,
+        &id,
+        &container,
+    );
 }
 
 #[ignore = "live: requires systemd user manager and podman"]
@@ -478,6 +645,7 @@ fn gc_scope_isolates_sibling_fixtures() {
     );
     let shared_gc = assert_gc_logged_reap(&victim_shared);
     assert_teardown_logged_reload(
+        &cistella::operation_log::log_root(),
         &shared_gc,
         &victim_shared,
         &container_shared,
@@ -523,6 +691,7 @@ fn gc_scope_isolates_sibling_fixtures() {
     );
     let gc_id = assert_gc_logged_reap(&victim_isolated);
     assert_teardown_logged_reload(
+        &cistella::operation_log::log_root(),
         &gc_id,
         &victim_isolated,
         &container_isolated,
@@ -538,7 +707,15 @@ fn gc_scope_isolates_sibling_fixtures() {
 #[ignore = "live: requires systemd user manager and podman"]
 #[test]
 fn gc_scope_isolates_stable_orphans() {
+    // The exclusive lane never soft-skips: without a live
+    // backend the lane fails instead of passing vacuously. The
+    // same test still skips honestly anywhere else (audit legs
+    // without a backend, local runs).
     if !systemd_gate() {
+        assert!(
+            std::env::var("CISTELLA_ISOLATION_LANE").is_err(),
+            "isolation lane requires a live backend"
+        );
         return;
     }
     let home = home_dir();
@@ -556,7 +733,15 @@ fn gc_scope_isolates_stable_orphans() {
         "sibling present pre-gc"
     );
     let scope = format!("{victim_shared},{sibling_shared}");
-    let out = run_gc_isolated(&home, &scope, None);
+    // Private state root for this invocation: the receipt scan
+    // below reads only what this gc wrote, so the bound op is
+    // the invoked gc by construction. Under the lane the root
+    // persists in the artifact directory for upload; locally it
+    // is a tempdir that cleans itself up.
+    let (_shared_keep, shared_root) =
+        invocation_state_root("shared", &victim_shared);
+    let shared_logs = shared_root.join("cistella/logs");
+    let out = run_gc_isolated(&home, &scope, Some(&shared_root));
     assert!(
         out.status.success(),
         "shared sibling gc: {}",
@@ -570,9 +755,12 @@ fn gc_scope_isolates_stable_orphans() {
         !unit_path(&home, &sibling_shared).exists(),
         "shared sibling gc removes its own fixture"
     );
-    let shared_gc = assert_gc_logged_reap(&victim_shared);
-    assert_gc_logged_reap(&sibling_shared);
+    let shared_gc = assert_gc_op_reaps_exactly(
+        &shared_logs,
+        &[&victim_shared, &sibling_shared],
+    );
     assert_teardown_logged_reload(
+        &shared_logs,
         &shared_gc,
         &victim_shared,
         &format!("cistella-{victim_shared}"),
@@ -591,6 +779,15 @@ fn gc_scope_isolates_stable_orphans() {
         "isolated sibling gc: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // The receipt-less shape is only exercised when the log
+    // failure is proven in-stream: a silent pass here would
+    // leave the arm's premise unobserved.
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("operation log unavailable"),
+        "sibling gc proves its log failure in-stream: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         !unit_path(&home, &sibling).exists(),
         "scoped gc still reaps its own orphan"
@@ -601,8 +798,11 @@ fn gc_scope_isolates_stable_orphans() {
     );
     assert_no_gc_logged_reap(&victim);
     // Owning gc, scoped to the victim, reaps with the full
-    // receipt chain intact.
-    let out = run_gc_isolated(&home, &victim, None);
+    // receipt chain intact, again under a private root so the
+    // receipt is the invocation's own.
+    let (_owning_keep, owning_root) = invocation_state_root("owning", &victim);
+    let owning_logs = owning_root.join("cistella/logs");
+    let out = run_gc_isolated(&home, &victim, Some(&owning_root));
     assert!(
         out.status.success(),
         "owning gc: {}",
@@ -612,8 +812,9 @@ fn gc_scope_isolates_stable_orphans() {
         !unit_path(&home, &victim).exists(),
         "owning gc reaps its orphan"
     );
-    let gc_id = assert_gc_logged_reap(&victim);
+    let gc_id = assert_gc_op_reaps_exactly(&owning_logs, &[&victim]);
     assert_teardown_logged_reload(
+        &owning_logs,
         &gc_id,
         &victim,
         &format!("cistella-{victim}"),
