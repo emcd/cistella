@@ -149,7 +149,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Prove test doubles (backend-free controls)
-        # The 90 self-test fixtures pin parsing, predicate
+        # The 91 self-test fixtures pin parsing, predicate
         # validation, union/disjoint/ordinary rules, filter
         # generation, the flaky-leg decision table, and the
         # isolation-lane identity — without cargo. New
@@ -377,11 +377,15 @@ jobs:
         # this check name would read as the authoritative
         # boundary proof without proving it.
         # CISTELLA_ISOLATION_LANE turns the backend gate from a
-        # soft skip into a hard failure, and immediate output
-        # keeps passing child streams in the retained log.
+        # soft skip into a hard failure, immediate output keeps
+        # passing child streams in the retained log, and
+        # CISTELLA_ISOLATION_ARTIFACTS persists the per-invocation
+        # state roots (same directory the upload step below
+        # retains) instead of tempdirs that vanish at test exit.
         env:
           ROSTER_ISOLATION: ${{ needs.roster.outputs.isolation }}
           CISTELLA_ISOLATION_LANE: '1'
+          CISTELLA_ISOLATION_ARTIFACTS: ${{ github.workspace }}/isolation-artifacts
         run: |
           set -euo pipefail
           cargo nextest run --release --locked --config-file .auxiliary/configuration/nextest.toml -P live --run-ignored=all -E "$ROSTER_ISOLATION" --success-output=immediate 2>&1 | tee isolation.log
@@ -395,26 +399,18 @@ jobs:
           name: isolation-log-${{ matrix.platform }}
           path: isolation.log
 
-      - name: Collect operation logs
-        # Same honest-red attribution as the gating legs, always
-        # retained here: a green lane run carries the positive
-        # receipts the boundary verdict rests on, so failure-only
-        # collection would discard the evidence that matters.
-        if: always()
-        run: |
-          mkdir -p op-log
-          if [ -d "${XDG_STATE_HOME:-$HOME/.local/state}/cistella/logs" ]; then
-            cp -r "${XDG_STATE_HOME:-$HOME/.local/state}/cistella/logs" op-log/logs
-          else
-            echo "no operation logs on this leg" > op-log/README
-          fi
-
-      - name: Upload operation logs
+      - name: Upload isolation artifacts
+        # The bound receipts the verdict rests on: each logged
+        # gc ran under a private state root inside this directory
+        # (see CISTELLA_ISOLATION_ARTIFACTS above), so the ambient
+        # op-log collection used elsewhere would retain nothing
+        # here. Always uploaded: a green lane carries the positive
+        # receipts, not just honest-reds.
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: op-log-isolation-${{ matrix.platform }}
-          path: op-log
+          name: isolation-artifacts-${{ matrix.platform }}
+          path: isolation-artifacts
           retention-days: 14
 
   diagnostic:
