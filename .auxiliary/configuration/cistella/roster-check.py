@@ -692,18 +692,25 @@ def check_workflow_identities(text):
                 "input (the lane always runs the full isolated set)"
             )
         lane_env_found = False
+        lane_artifacts_found = False
         for _name, step in workflow_steps(isolation_block):
             for ln in step.splitlines():
-                if re.match(
-                    r"^\s*CISTELLA_ISOLATION_LANE\s*:",
-                    ln.split("#", 1)[0],
-                ):
+                code = ln.split("#", 1)[0]
+                if re.match(r"^\s*CISTELLA_ISOLATION_LANE\s*:", code):
                     lane_env_found = True
+                if re.match(r"^\s*CISTELLA_ISOLATION_ARTIFACTS\s*:", code):
+                    lane_artifacts_found = True
         if not lane_env_found:
             fail(
                 "workflow identity: `isolation` job never sets "
                 "CISTELLA_ISOLATION_LANE (the lane must fail on no "
                 "execution instead of soft-skipping)"
+            )
+        if not lane_artifacts_found:
+            fail(
+                "workflow identity: `isolation` job never sets "
+                "CISTELLA_ISOLATION_ARTIFACTS (the lane must persist "
+                "invocation roots for upload)"
             )
         bound_isolation_found = False
         for _name, step in workflow_steps(isolation_block):
@@ -1594,6 +1601,7 @@ jobs:
         env:
           ROSTER_ISOLATION: ${{ needs.roster.outputs.isolation }}
           CISTELLA_ISOLATION_LANE: '1'
+          CISTELLA_ISOLATION_ARTIFACTS: 'artifacts'
         run: |
           cargo nextest run --release --locked --config-file .auxiliary/configuration/nextest.toml -P live --run-ignored=all -E "$ROSTER_ISOLATION" --success-output=immediate 2>&1 | tee isolation.log
   audit:
@@ -1658,6 +1666,17 @@ jobs:
         lambda: check_workflow_identities(
             GOOD_WORKFLOW.replace(
                 "          CISTELLA_ISOLATION_LANE: '1'\n",
+                "",
+            )
+        ),
+        False,
+        "never sets",
+    )
+    check(
+        "workflow-isolation-no-artifacts-env",
+        lambda: check_workflow_identities(
+            GOOD_WORKFLOW.replace(
+                "          CISTELLA_ISOLATION_ARTIFACTS: 'artifacts'\n",
                 "",
             )
         ),
