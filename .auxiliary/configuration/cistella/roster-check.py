@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Roster check for the flaky live-test quarantine tier.
+"""Roster check for the flaky live-test quarantine tier and the
+isolated live-test lane.
 
 Proves, at the exact tip and from execution output (never from
 reading config): per-predicate exact-one live-eligible identity
 verified against the raw discovered set AND real `nextest -E`
-selection; informational-equals-roster; tier disjointness;
-union against an independent baseline; ordinary-test
-preservation. All identity comparisons use composite
-(binary-id, test-name) identities.
+selection; informational-equals-roster; lane-equals-roster; tier
+disjointness; union against an independent baseline;
+ordinary-test preservation. All identity comparisons use
+composite (binary-id, test-name) identities.
 
 Discovery discipline (deliberate):
 - Baseline: NO cargo profile flag, --run-ignored=all,
@@ -21,7 +22,7 @@ Discovery discipline (deliberate):
   (--release --locked): debug-profile binaries are not what
   CI runs.
 
-Usage: roster-check.py <roster> <inclusion -E> <exclusion -E> [--config-file P]
+Usage: roster-check.py <roster> <inclusion -E> <isolation -E> <exclusion -E> [--config-file P]
        roster-check.py <roster> GENERATE [GENERATE]
        roster-check.py --self-test   # backend-free fixtures, no cargo
        roster-check.py decide-flaky <log> --exit-code N --expect-empty true|false
@@ -48,24 +49,12 @@ def fail(msg):
 # ------------------------------------------------------------------
 # Pure core (backend-free; exercised by --self-test).
 # ------------------------------------------------------------------
-def parse_roster(text, source="<roster>"):
-    """Strict schema: exactly one top-level `quarantined` key
-    holding a list of non-blank strings with no internal
-    whitespace. Unknown keys, wrong types, duplicates fail."""
-    try:
-        doc = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as e:
-        fail(f"{source}: malformed TOML: {e}")
-    if not isinstance(doc, dict):
-        fail(f"{source}: top level must be a table")
-    unknown = sorted(set(doc) - {"quarantined"})
-    if unknown:
-        fail(f"{source}: unknown fields rejected: {unknown}")
-    if "quarantined" not in doc:
-        fail(f"{source}: missing required `quarantined` array")
-    names = doc["quarantined"]
+def _validate_names(names, key, source):
+    """Shared name-list validation for one roster tier: a list
+    of non-blank strings with no internal whitespace and no
+    duplicates."""
     if not isinstance(names, list) or any(not isinstance(n, str) for n in names):
-        fail(f"{source}: `quarantined` must be an array of strings")
+        fail(f"{source}: `{key}` must be an array of strings")
     bad = sorted(
         {n for n in names if (not n) or (n != n.strip()) or any(c.isspace() for c in n)}
     )
@@ -75,6 +64,32 @@ def parse_roster(text, source="<roster>"):
         dupes = sorted({n for n in names if names.count(n) > 1})
         fail(f"{source}: duplicate roster entries: {dupes}")
     return list(names)
+
+
+def parse_roster(text, source="<roster>"):
+    """Strict schema: exactly the top-level `quarantined` and
+    `isolated` keys, each holding a list of non-blank strings
+    with no internal whitespace. Unknown keys, wrong types,
+    duplicates (within or across tiers) fail."""
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        fail(f"{source}: malformed TOML: {e}")
+    if not isinstance(doc, dict):
+        fail(f"{source}: top level must be a table")
+    unknown = sorted(set(doc) - {"quarantined", "isolated"})
+    if unknown:
+        fail(f"{source}: unknown fields rejected: {unknown}")
+    if "quarantined" not in doc:
+        fail(f"{source}: missing required `quarantined` array")
+    if "isolated" not in doc:
+        fail(f"{source}: missing required `isolated` array")
+    quarantined = _validate_names(doc["quarantined"], "quarantined", source)
+    isolated = _validate_names(doc["isolated"], "isolated", source)
+    shared = sorted(set(quarantined) & set(isolated))
+    if shared:
+        fail(f"{source}: entries in both tiers: {shared}")
+    return quarantined, isolated
 
 
 def check_predicate_raw(name, baseline_all):
@@ -111,14 +126,18 @@ def check_informational_equals(flaky_set, expected_set):
         )
 
 
-def check_disjoint(gating_set, flaky_set):
-    overlap = gating_set & flaky_set
-    if overlap:
-        fail(f"tiers overlap: {sorted(f'{b}::{t}' for b, t in overlap)}")
+def check_disjoint(*sets):
+    seen = set()
+    dupes = set()
+    for s in sets:
+        dupes |= seen & s
+        seen |= s
+    if dupes:
+        fail(f"tiers overlap: {sorted(f'{b}::{t}' for b, t in dupes)}")
 
 
-def check_union(gating_live, flaky_live, baseline_live):
-    union = gating_live | flaky_live
+def check_union(gating_live, flaky_live, isolated_live, baseline_live):
+    union = gating_live | flaky_live | isolated_live
     if union != baseline_live:
         fail(
             "union != baseline live universe: "
@@ -135,15 +154,23 @@ def check_ordinary_preserved(gating_all, baseline_all):
         fail(f"gating dropped ordinary tests: {missing}")
 
 
-def filters_for(names):
-    """Build the -E selection pair. Empty roster: an inclusion
-    matching nothing (flaky leg runs --no-tests pass) and an
-    exclusion matching everything (gating byte-identical)."""
-    if names:
-        inclusion = " or ".join(f"test({n})" for n in names)
-    else:
-        inclusion = "test(__no_such_test__)"
-    return inclusion, f"not ({inclusion})"
+def filters_for(quarantined, isolated):
+    """Build the -E selection triple. Empty tiers match nothing
+    (the flaky leg runs --no-tests pass; the isolation job has
+    no empty selection — an empty isolated set fails loudly in
+    the lane instead of passing silently). The gating exclusion
+    removes both tiers, so gating stays byte-identical when both
+    are empty."""
+
+    def inclusion(names):
+        if names:
+            return " or ".join(f"test({n})" for n in names)
+        return "test(__no_such_test__)"
+
+    q_inclusion = inclusion(quarantined)
+    i_inclusion = inclusion(isolated)
+    exclusion = f"not ({q_inclusion}) and not ({i_inclusion})"
+    return q_inclusion, i_inclusion, exclusion
 
 
 def effective_flaky_filter(inclusion, manual):
@@ -281,7 +308,7 @@ class Lister:
         return self._run(profile, f"test({name})", False)
 
 
-def evaluate(lister, names, inclusion, exclusion):
+def evaluate(lister, quarantined, isolated, q_inclusion, i_inclusion, exclusion):
     """Full orchestration over an injected listing backend.
     Returns evidence counts. Raises SystemExit on any failure."""
     baseline = lister.baseline()
@@ -293,10 +320,10 @@ def evaluate(lister, names, inclusion, exclusion):
     # each tier profile. The raw check runs on the FULL
     # discovered set (ignored or not) so an ordinary-test
     # collision cannot hide behind a profile filter.
-    expected = {}
-    for name in names:
+    expected_q = {}
+    for name in quarantined:
         holders = check_predicate_raw(name, baseline)
-        expected[name] = holders
+        expected_q[name] = holders
         for profile in ("live", "flaky"):
             sel = {(b, t) for b, t, ign in lister.predicate(profile, name) if ign}
             if sel != {holders}:
@@ -304,25 +331,46 @@ def evaluate(lister, names, inclusion, exclusion):
                     f"roster entry {name!r} does not select exactly itself "
                     f"under -P {profile}: {[f'{b}::{t}' for b, t in sorted(sel)]}"
                 )
+    expected_i = {}
+    for name in isolated:
+        holders = check_predicate_raw(name, baseline)
+        expected_i[name] = holders
+        sel = {(b, t) for b, t, ign in lister.predicate("live", name) if ign}
+        if sel != {holders}:
+            fail(
+                f"roster entry {name!r} does not select exactly itself "
+                f"under -P live: {[f'{b}::{t}' for b, t in sorted(sel)]}"
+            )
 
-    # 2. Informational selection equals the roster.
-    flaky = {(b, t) for b, t, _ in lister.selection("flaky", inclusion)}
-    check_informational_equals(flaky, set(expected.values()))
+    # 2. Tier selections equal their rosters.
+    flaky = {(b, t) for b, t, _ in lister.selection("flaky", q_inclusion)}
+    check_informational_equals(flaky, set(expected_q.values()))
+    lane = {(b, t) for b, t, _ in lister.selection("live", i_inclusion)}
+    if lane != set(expected_i.values()):
+        fail(
+            "isolation selection != roster: "
+            f"missing={sorted(f'{b}::{t}' for b, t in set(expected_i.values()) - lane)} "
+            f"extra={sorted(f'{b}::{t}' for b, t in lane - set(expected_i.values()))}"
+        )
 
-    # 3. Gating selection, disjointness, union, ordinary preserved.
+    # 3. Gating selection, three-way disjointness, union,
+    # ordinary preserved.
     gating = lister.selection("live", exclusion)
     gating_set = {(b, t) for b, t, _ in gating}
-    check_disjoint(gating_set, flaky)
+    check_disjoint(gating_set, flaky, lane)
     check_union(
         {(b, t) for b, t, ign in gating if ign},
         flaky,
+        lane,
         baseline_live,
     )
     check_ordinary_preserved(gating, baseline)
     return {
-        "roster": len(names),
+        "quarantined": len(quarantined),
+        "isolated": len(isolated),
         "gating_live": sum(1 for _, _, ign in gating if ign),
         "flaky_live": len(flaky),
+        "isolated_live": len(lane),
         "ordinary_preserved": sum(1 for _, _, ign in gating if not ign),
     }
 
@@ -577,6 +625,77 @@ def check_workflow_identities(text):
                 "workflow identity: `audit` job references "
                 f"inputs.{m.group(1)} (audit always runs the complete set)"
             )
+    if "isolation" in jobs:
+        # Seat-exclusive lane identity: the `isolation` job runs
+        # exactly the roster isolated selection on its own
+        # runners, so no unscoped suite gc shares the seat. It
+        # takes no manual input (an empty isolated set fails
+        # loudly in the lane instead of passing silently), binds
+        # the generated filter through step `env`, and retains
+        # its own log under a distinct check name.
+        isolation_block = jobs["isolation"]
+        isolation_head = (
+            isolation_block.split("steps:")[0]
+            if "steps:" in isolation_block
+            else isolation_block
+        )
+        m = re.search(r"inputs\.(\w+)", isolation_head)
+        if m:
+            fail(
+                "workflow identity: `isolation` job is conditional on "
+                f"inputs.{m.group(1)} (the exclusive lane always executes)"
+            )
+        isolation_code = "\n".join(
+            ln.split("#", 1)[0] for ln in isolation_block.splitlines()
+        )
+        if re.search(r"inputs\.(\w+)", isolation_code):
+            fail(
+                "workflow identity: `isolation` job references a manual "
+                "input (the lane always runs the full isolated set)"
+            )
+        bound_isolation_found = False
+        for _name, step in workflow_steps(isolation_block):
+            bindings = step_env_bindings(step)
+            lines = [ln.split("#", 1)[0] for ln in step_run_content(step)]
+            for var, expr in bindings.items():
+                if not re.fullmatch(
+                    r"\s*needs\.roster\.outputs\.isolation\s*", expr[3:-2]
+                ):
+                    continue
+                for ln in lines:
+                    if re.search(
+                        r"^\s*cargo\s+nextest\s+run"
+                        r"\s+--release\s+--locked"
+                        r"\s+--config-file\s+\S+"
+                        r"\s+-P\s+live\s+--run-ignored=all"
+                        r"\s+-E\s+\"\$" + var + r"\""
+                        r"\s+2>&1\s*\|\s*tee\s+isolation\.log\s*$",
+                        ln,
+                    ) or re.search(
+                        r"^\s*cargo\s+nextest\s+run"
+                        r"\s+--release\s+--locked"
+                        r"\s+--config-file\s+\S+"
+                        r"\s+-P\s+live\s+--run-ignored=all"
+                        r"\s+-E\s+\"\$\{" + var + r"\}\""
+                        r"\s+2>&1\s*\|\s*tee\s+isolation\.log\s*$",
+                        ln,
+                    ):
+                        bound_isolation_found = True
+        if not bound_isolation_found:
+            fail(
+                "workflow identity: `isolation` job does not run "
+                "exactly the roster isolation selection through a "
+                "quoted step-`env` argument"
+            )
+        isolation_template = job_display_template("isolation", isolation_block)
+        for other, block in jobs.items():
+            if other == "isolation":
+                continue
+            if job_display_template(other, block) == isolation_template:
+                fail(
+                    "workflow identity: `isolation` check name collides "
+                    f"with `{other}` ({isolation_template})"
+                )
     defines_filter_input = bool(re.search(r"^\s*filter:\s*$", text, re.M))
     if defines_filter_input:
         if "diagnostic" not in jobs:
@@ -654,38 +773,82 @@ def cmd_self_test():
     # -- parse_roster --
     check(
         "valid-double-quoted",
-        lambda: parse_roster('quarantined = ["a::b"]\n', "t"),
+        lambda: parse_roster('quarantined = ["a::b"]\nisolated = []\n', "t"),
         True,
     )
     check(
         "valid-single-quoted",
-        lambda: parse_roster("quarantined = ['a::b']\n", "t"),
+        lambda: parse_roster("quarantined = ['a::b']\nisolated = []\n", "t"),
         True,
     )
-    check("valid-empty", lambda: parse_roster("quarantined = []\n", "t"), True)
+    check(
+        "valid-empty",
+        lambda: parse_roster("quarantined = []\nisolated = []\n", "t"),
+        True,
+    )
+    check(
+        "valid-isolated",
+        lambda: parse_roster('quarantined = []\nisolated = ["c::d"]\n', "t"),
+        True,
+    )
     check(
         "valid-multiline",
-        lambda: parse_roster('quarantined = [\n  "a::b",\n]\n', "t"),
+        lambda: parse_roster('quarantined = [\n  "a::b",\n]\nisolated = []\n', "t"),
         True,
     )
     check("reject-malformed", lambda: parse_roster("quarantined = [\n", "t"), False)
     check(
         "reject-unknown-field",
-        lambda: parse_roster("quarantined = []\nother = 1\n", "t"),
+        lambda: parse_roster("quarantined = []\nisolated = []\nother = 1\n", "t"),
         False,
     )
-    check("reject-missing-key", lambda: parse_roster("x = []\n", "t"), False)
-    check("reject-non-list", lambda: parse_roster('quarantined = "a::b"\n', "t"), False)
-    check("reject-non-string", lambda: parse_roster("quarantined = [1]\n", "t"), False)
+    check(
+        "reject-missing-key",
+        lambda: parse_roster("x = []\n", "t"),
+        False,
+        "unknown fields rejected",
+    )
+    check(
+        "reject-missing-isolated",
+        lambda: parse_roster('quarantined = ["a::b"]\n', "t"),
+        False,
+        "missing required `isolated` array",
+    )
+    check(
+        "reject-non-list",
+        lambda: parse_roster('quarantined = "a::b"\nisolated = []\n', "t"),
+        False,
+    )
+    check(
+        "reject-non-string",
+        lambda: parse_roster("quarantined = [1]\nisolated = []\n", "t"),
+        False,
+    )
     check(
         "reject-duplicate",
-        lambda: parse_roster('quarantined = ["a::b", "a::b"]\n', "t"),
+        lambda: parse_roster('quarantined = ["a::b", "a::b"]\nisolated = []\n', "t"),
         False,
     )
-    check("reject-blank", lambda: parse_roster('quarantined = [""]\n', "t"), False)
-    check("reject-spaced", lambda: parse_roster('quarantined = ["a b"]\n', "t"), False)
     check(
-        "reject-padded", lambda: parse_roster('quarantined = [" a::b"]\n', "t"), False
+        "reject-cross-tier-duplicate",
+        lambda: parse_roster('quarantined = ["a::b"]\nisolated = ["a::b"]\n', "t"),
+        False,
+        "entries in both tiers",
+    )
+    check(
+        "reject-blank",
+        lambda: parse_roster('quarantined = [""]\nisolated = []\n', "t"),
+        False,
+    )
+    check(
+        "reject-spaced",
+        lambda: parse_roster('quarantined = ["a b"]\nisolated = []\n', "t"),
+        False,
+    )
+    check(
+        "reject-padded",
+        lambda: parse_roster('quarantined = [" a::b"]\nisolated = []\n', "t"),
+        False,
     )
 
     # -- check_predicate (pure) --
@@ -825,8 +988,12 @@ def cmd_self_test():
     check(
         "filters-empty",
         lambda: (
-            filters_for([])
-            == ("test(__no_such_test__)", "not (test(__no_such_test__))")
+            filters_for([], [])
+            == (
+                "test(__no_such_test__)",
+                "test(__no_such_test__)",
+                "not (test(__no_such_test__)) and not (test(__no_such_test__))",
+            )
             or _fail()
         ),
         True,
@@ -834,8 +1001,25 @@ def cmd_self_test():
     check(
         "filters-pair",
         lambda: (
-            filters_for(["a::b", "c::d"])
-            == ("test(a::b) or test(c::d)", "not (test(a::b) or test(c::d))")
+            filters_for(["a::b", "c::d"], [])
+            == (
+                "test(a::b) or test(c::d)",
+                "test(__no_such_test__)",
+                "not (test(a::b) or test(c::d)) and not (test(__no_such_test__))",
+            )
+            or _fail()
+        ),
+        True,
+    )
+    check(
+        "filters-isolated-only",
+        lambda: (
+            filters_for([], ["e::f"])
+            == (
+                "test(__no_such_test__)",
+                "test(e::f)",
+                "not (test(__no_such_test__)) and not (test(e::f))",
+            )
             or _fail()
         ),
         True,
@@ -987,14 +1171,14 @@ def cmd_self_test():
     I = lambda t: ("bin", t, True)  # noqa: E731
     U = lambda t: ("bin", t, False)  # noqa: E731
 
-    def run_eval(names, baseline, inclusion, exclusion, live_df=(), flaky_df=()):
+    def run_eval(q, iso, baseline, q_inc, i_inc, exc, live_df=(), flaky_df=()):
         fl = FakeLister(baseline, live_df, flaky_df)
-        out = evaluate(fl, names, inclusion, exclusion)
+        out = evaluate(fl, q, iso, q_inc, i_inc, exc)
         return fl, out
 
-    def e2e(names, baseline, live_df=(), flaky_df=()):
-        inc, exc = filters_for(names)
-        fl, _ = run_eval(names, baseline, inc, exc, live_df, flaky_df)
+    def e2e(q, baseline, iso=(), live_df=(), flaky_df=()):
+        q_inc, i_inc, exc = filters_for(q, iso)
+        fl, _ = run_eval(q, iso, baseline, q_inc, i_inc, exc, live_df, flaky_df)
         return fl
 
     def has_flag(calls, want, without):
@@ -1003,6 +1187,23 @@ def cmd_self_test():
     base90 = [I("m::live1"), I("m::live2"), U("m::ord1")]
     check("e2e-empty-roster", lambda: e2e([], base90), True)
     check("e2e-one-entry", lambda: e2e(["m::live1"], base90), True)
+    check(
+        "e2e-three-tier",
+        lambda: e2e(["m::live1"], base90 + [I("m::live3")], ["m::live2"]),
+        True,
+    )
+    check(
+        "e2e-isolated-stale",
+        lambda: e2e([], base90, ["m::gone"]),
+        False,
+        "matches 0 tests in raw set",
+    )
+    check(
+        "e2e-cross-tier-overlap",
+        lambda: e2e(["m::live1"], base90, ["m::live1"]),
+        False,
+        "tiers overlap",
+    )
     check(
         "e2e-stale",
         lambda: e2e(["m::gone"], base90),
@@ -1038,19 +1239,23 @@ def cmd_self_test():
 
     def _e2e_overlap_only():
         # Gating selection ignores the exclusion: raw, predicate,
-        # and informational checks all pass, so disjointness is
-        # the ONLY failing check.
+        # informational, and lane checks all pass, so
+        # disjointness is the ONLY failing check. The bypass
+        # applies to the exclusion-shaped filter only, so the
+        # isolated positive selection still proves itself.
         class NoExclusion(FakeLister):
             def selection(self, profile, filt):
-                if profile == "live":
+                if profile == "live" and filt.strip().startswith("not ("):
                     return {i for i in self._baseline if i[1] not in self.live_df}
                 return super().selection(profile, filt)
 
         return evaluate(
             NoExclusion(base90),
             ["m::live1"],
+            ["m::live2"],
             "test(m::live1)",
-            "not (test(m::live1))",
+            "test(m::live2)",
+            "not (test(m::live1)) and not (test(m::live2))",
         )
 
     check(
@@ -1074,8 +1279,10 @@ def cmd_self_test():
         return evaluate(
             DropFlaky(base90),
             ["m::live1"],
+            [],
             "test(m::live1)",
-            "not (test(m::live1))",
+            "test(__no_such_test__)",
+            "not (test(m::live1)) and not (test(__no_such_test__))",
         )
 
     check(
@@ -1098,9 +1305,38 @@ def cmd_self_test():
         return evaluate(
             DropOrdinary(base90),
             [],
+            [],
             "test(__no_such_test__)",
-            "not (test(__no_such_test__))",
+            "test(__no_such_test__)",
+            "not (test(__no_such_test__)) and not (test(__no_such_test__))",
         )
+
+    def _e2e_isolation_mismatch_only():
+        # Isolated selection drops a rostered test while raw,
+        # predicate, and informational checks pass: the lane
+        # equality is the ONLY failing check.
+        class DropIsolation(FakeLister):
+            def selection(self, profile, filt):
+                got = super().selection(profile, filt)
+                if profile == "live" and not filt.strip().startswith("not ("):
+                    got = {i for i in got if i[1] != "m::live2"}
+                return got
+
+        return evaluate(
+            DropIsolation(base90 + [I("m::live3")]),
+            ["m::live1"],
+            ["m::live2"],
+            "test(m::live1)",
+            "test(m::live2)",
+            "not (test(m::live1)) and not (test(m::live2))",
+        )
+
+    check(
+        "e2e-isolation-mismatch-only",
+        lambda: _e2e_isolation_mismatch_only(),
+        False,
+        "isolation selection != roster",
+    )
 
     def _e2e_command_builder_flags():
         # Every listing carries the execution build flags; the
@@ -1118,8 +1354,8 @@ def cmd_self_test():
         # of these (e.g. adding --ignore-default-filter to a
         # tier, or -P to the baseline) must fail here.
         fl = FakeLister(base90)
-        inc, exc = filters_for(["m::live1"])
-        evaluate(fl, ["m::live1"], inc, exc)
+        q_inc, i_inc, exc = filters_for(["m::live1"], [])
+        evaluate(fl, ["m::live1"], [], q_inc, i_inc, exc)
         by_kind = {}
         for argv in fl.recorded:
             assert argv[:5] == [
@@ -1142,8 +1378,9 @@ def cmd_self_test():
                 assert "-P" in argv, argv
                 by_kind.setdefault("tier", []).append(argv)
         assert by_kind.get("baseline"), "baseline listing missing"
-        assert len(by_kind.get("tier", [])) >= 3, by_kind.keys()
-        # tier calls are exactly: 2 predicate checks + 2 selection checks
+        assert len(by_kind.get("tier", [])) == 5, by_kind.keys()
+        # tier calls are exactly: 2 predicate checks plus flaky,
+        # isolation, and gating selections
         return True
 
     def _e2e_production_argv_pinned():
@@ -1291,6 +1528,14 @@ jobs:
           MANUAL_FILTER: ${{ inputs.filter }}
         run: |
           cargo nextest run -E "( $MANUAL_FILTER ) and exclusion" 2>&1 | tee diagnostic.log
+  isolation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test (isolation lane)
+        env:
+          ROSTER_ISOLATION: ${{ needs.roster.outputs.isolation }}
+        run: |
+          cargo nextest run --release --locked --config-file .auxiliary/configuration/nextest.toml -P live --run-ignored=all -E "$ROSTER_ISOLATION" 2>&1 | tee isolation.log
   audit:
     if: inputs.full_audit == true
     runs-on: ubuntu-latest
@@ -1303,6 +1548,39 @@ jobs:
         "workflow-good",
         lambda: check_workflow_identities(GOOD_WORKFLOW),
         True,
+    )
+    check(
+        "workflow-isolation-references-input",
+        lambda: check_workflow_identities(
+            GOOD_WORKFLOW.replace(
+                'cargo nextest run --release --locked --config-file .auxiliary/configuration/nextest.toml -P live --run-ignored=all -E "$ROSTER_ISOLATION"',
+                "cargo nextest run --release --config-file .auxiliary/configuration/nextest.toml -E '( inputs.filter )' 2>&1 | tee isolation.log",
+            )
+        ),
+        False,
+        "references a manual input",
+    )
+    check(
+        "workflow-isolation-wrong-selection",
+        lambda: check_workflow_identities(
+            GOOD_WORKFLOW.replace(
+                'cargo nextest run --release --locked --config-file .auxiliary/configuration/nextest.toml -P live --run-ignored=all -E "$ROSTER_ISOLATION"',
+                "cargo nextest run -E 'something-else' 2>&1 | tee isolation.log",
+            )
+        ),
+        False,
+        "does not run exactly the roster isolation selection",
+    )
+    check(
+        "workflow-isolation-name-collision",
+        lambda: check_workflow_identities(
+            GOOD_WORKFLOW.replace(
+                "  isolation:\n    runs-on:",
+                "  isolation:\n    name: diagnostic\n    runs-on:",
+            )
+        ),
+        False,
+        "check name collides",
     )
     check(
         "workflow-required-references-filter",
@@ -1606,31 +1884,35 @@ def main():
         else:
             rest.append(args[i])
             i += 1
-    if len(rest) != 3:
+    if len(rest) != 4:
         sys.exit(
-            "usage: roster-check.py <roster> <inclusion> <exclusion> [--config-file P] | <roster> GENERATE [GENERATE] | --self-test | decide-flaky <log> --exit-code N --expect-empty true|false"
+            "usage: roster-check.py <roster> <inclusion> <isolation> <exclusion> [--config-file P] | <roster> GENERATE [GENERATE] | --self-test | decide-flaky <log> --exit-code N --expect-empty true|false"
         )
-    cmd_check(rest[0], rest[1], rest[2], config)
+    cmd_check(rest[0], rest[1], rest[2], rest[3], config)
 
 
-def cmd_check(roster_path, inclusion, exclusion, config):
+def cmd_check(roster_path, q_inclusion, i_inclusion, exclusion, config):
     with open(roster_path, "rb") as f:
-        names = parse_roster(f.read().decode("utf-8"), roster_path)
-    ev = evaluate(Lister(config), names, inclusion, exclusion)
+        quarantined, isolated = parse_roster(f.read().decode("utf-8"), roster_path)
+    ev = evaluate(
+        Lister(config), quarantined, isolated, q_inclusion, i_inclusion, exclusion
+    )
     print(
-        f"roster-check OK: roster={ev['roster']} "
-        f"gating-live={ev['gating_live']} flaky-live={ev['flaky_live']} "
+        f"roster-check OK: quarantined={ev['quarantined']} "
+        f"isolated={ev['isolated']} gating-live={ev['gating_live']} "
+        f"flaky-live={ev['flaky_live']} isolated-live={ev['isolated_live']} "
         f"ordinary-preserved={ev['ordinary_preserved']}"
     )
 
 
 def cmd_generate(roster_path):
     with open(roster_path, "rb") as f:
-        names = parse_roster(f.read().decode("utf-8"), roster_path)
-    inclusion, exclusion = filters_for(names)
-    print(f"inclusion={inclusion}")
+        quarantined, isolated = parse_roster(f.read().decode("utf-8"), roster_path)
+    q_inclusion, i_inclusion, exclusion = filters_for(quarantined, isolated)
+    print(f"inclusion={q_inclusion}")
+    print(f"isolation={i_inclusion}")
     print(f"exclusion={exclusion}")
-    print(f"empty={'true' if not names else 'false'}")
+    print(f"empty={'true' if not quarantined else 'false'}")
 
 
 def cmd_effective_subset(roster_path, manual, config):
@@ -1642,12 +1924,12 @@ def cmd_effective_subset(roster_path, manual, config):
     omission accounting so an empty diagnostic selection is
     distinguishable from an unexpected empty selection)."""
     with open(roster_path, "rb") as f:
-        names = parse_roster(f.read().decode("utf-8"), roster_path)
-    inclusion, _ = filters_for(names)
+        quarantined, _ = parse_roster(f.read().decode("utf-8"), roster_path)
+    inclusion, _, _ = filters_for(quarantined, [])
     effective = effective_flaky_filter(inclusion, manual or "")
     selected = run_nextest_list(config, "flaky", effective, False)
     selected_names = sorted({t for _, t, _ in selected})
-    omitted = sorted(n for n in names if n not in selected_names)
+    omitted = sorted(n for n in quarantined if n not in selected_names)
     print(f"effective_filter={effective}")
     print(f"empty={'true' if not selected else 'false'}")
     print(f"omitted={','.join(omitted)}")
