@@ -62,6 +62,7 @@ jobs:
           GEN="$(python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml GENERATE GENERATE)"
           {
             echo "inclusion=$(printf '%s' "$GEN" | sed -n 's/^inclusion=//p')"
+            echo "isolation=$(printf '%s' "$GEN" | sed -n 's/^isolation=//p')"
             echo "exclusion=$(printf '%s' "$GEN" | sed -n 's/^exclusion=//p')"
             echo "empty=$(printf '%s' "$GEN" | sed -n 's/^empty=//p')"
           } >> "$GITHUB_OUTPUT"
@@ -74,10 +75,11 @@ jobs:
       - name: Prove roster accounting
         env:
           ROSTER_INCLUSION: ${{ steps.filters.outputs.inclusion }}
+          ROSTER_ISOLATION: ${{ steps.filters.outputs.isolation }}
           ROSTER_EXCLUSION: ${{ steps.filters.outputs.exclusion }}
         run: |
           set -euo pipefail
-          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
+          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_ISOLATION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
 
       - name: Prove workflow check identities
         # The required `test` job below always runs the full
@@ -121,10 +123,11 @@ jobs:
         # used, and retains this platform's evidence.
         env:
           ROSTER_INCLUSION: ${{ needs.roster.outputs.inclusion }}
+          ROSTER_ISOLATION: ${{ needs.roster.outputs.isolation }}
           ROSTER_EXCLUSION: ${{ needs.roster.outputs.exclusion }}
         run: |
           set -euo pipefail
-          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
+          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_ISOLATION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
       - name: Enable systemd lingering
         # Live sessions run under the runner user's systemd user
         # manager; lingering starts it without an active login.

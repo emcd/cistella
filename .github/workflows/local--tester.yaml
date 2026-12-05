@@ -115,6 +115,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       inclusion: ${{ steps.filters.outputs.inclusion }}
+      isolation: ${{ steps.filters.outputs.isolation }}
       exclusion: ${{ steps.filters.outputs.exclusion }}
       empty: ${{ steps.filters.outputs.empty }}
     steps:
@@ -142,15 +143,17 @@ jobs:
           GEN="$(python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml GENERATE GENERATE)"
           {
             echo "inclusion=$(printf '%s' "$GEN" | sed -n 's/^inclusion=//p')"
+            echo "isolation=$(printf '%s' "$GEN" | sed -n 's/^isolation=//p')"
             echo "exclusion=$(printf '%s' "$GEN" | sed -n 's/^exclusion=//p')"
             echo "empty=$(printf '%s' "$GEN" | sed -n 's/^empty=//p')"
           } >> "$GITHUB_OUTPUT"
 
       - name: Prove test doubles (backend-free controls)
-        # The 40 self-test fixtures pin parsing, predicate
+        # The 88 self-test fixtures pin parsing, predicate
         # validation, union/disjoint/ordinary rules, filter
-        # generation, and the flaky-leg decision table — without
-        # cargo. New roster-check logic must extend them.
+        # generation, the flaky-leg decision table, and the
+        # isolation-lane identity — without cargo. New
+        # roster-check logic must extend them.
         run: |
           set -euo pipefail
           python3 .auxiliary/configuration/cistella/roster-check.py --self-test
@@ -162,17 +165,20 @@ jobs:
         # informational leg below may be non-gating.
         env:
           ROSTER_INCLUSION: ${{ steps.filters.outputs.inclusion }}
+          ROSTER_ISOLATION: ${{ steps.filters.outputs.isolation }}
           ROSTER_EXCLUSION: ${{ steps.filters.outputs.exclusion }}
         run: |
           set -euo pipefail
-          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
+          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_ISOLATION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
 
       - name: Prove workflow check identities
         # REQUIRED gate (tier-1 G1): the required `test` job
         # always runs the full live-minus-roster selection and
         # never references the manual `filter` input; filtered
         # gating diagnostics live in the distinct `diagnostic`
-        # job; the `audit` job never references the filter.
+        # job; the `audit` job never references the filter; the
+        # `isolation` job always runs the full isolated selection
+        # with no manual input under its own check name.
         # Pin both consumer files so the release lane cannot
         # drift from the gating contract.
         run: |
@@ -215,10 +221,11 @@ jobs:
         # entries, overlap, union gaps, or ordinary-test removal.
         env:
           ROSTER_INCLUSION: ${{ needs.roster.outputs.inclusion }}
+          ROSTER_ISOLATION: ${{ needs.roster.outputs.isolation }}
           ROSTER_EXCLUSION: ${{ needs.roster.outputs.exclusion }}
         run: |
           set -euo pipefail
-          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
+          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_ISOLATION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
       - name: Enable systemd lingering
         # Live sessions run under the runner user's systemd user
         # manager; lingering starts it without an active login.
@@ -300,6 +307,111 @@ jobs:
           path: op-log
           retention-days: 14
 
+  isolation:
+    # Seat-exclusive lane for the stable planted-orphan control:
+    # runs exactly the roster isolated selection on its own
+    # runners, so no unscoped suite gc shares the seat. The
+    # selection is generated, never hand-written; an empty
+    # isolated set fails loudly here instead of passing
+    # silently, so exclusivity is a property of the lane. This
+    # check carries the boundary verdict: requiring it in
+    # branch protection is an operator settings step, and it
+    # must never be mistaken for the full-suite gate.
+    needs: [lint, roster]
+    strategy:
+      fail-fast: false
+      matrix:
+        # Same leg set as the gating suite: the lane proves
+        # the boundary everywhere the gate runs.
+        platform: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.platform }}
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9
+
+
+      - name: Prove roster accounting (this leg)
+        # Same required proof as every other leg: the lane
+        # executes the full isolated selection, and this step
+        # pins what "full" means at this tip.
+        env:
+          ROSTER_INCLUSION: ${{ needs.roster.outputs.inclusion }}
+          ROSTER_ISOLATION: ${{ needs.roster.outputs.isolation }}
+          ROSTER_EXCLUSION: ${{ needs.roster.outputs.exclusion }}
+        run: |
+          set -euo pipefail
+          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_ISOLATION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
+      - name: Enable systemd lingering
+        run: sudo loginctl enable-linger "$USER"
+
+      - name: Install Podman
+        run: sudo apt-get update && sudo apt-get install -y podman uidmap
+
+      - name: Verify session prerequisites
+        run: |
+          set -eu
+          podman --version
+          systemctl --user is-system-running --wait
+
+      - name: Build example images
+        run: ./data/dockerfiles/validate.sh
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Test (isolation lane)
+        # Exclusive live lane: the full isolated selection and
+        # nothing else, so no unscoped suite gc shares the seat.
+        # It never honors a manual filter: a filtered run under
+        # this check name would read as the authoritative
+        # boundary proof without proving it.
+        env:
+          ROSTER_ISOLATION: ${{ needs.roster.outputs.isolation }}
+        run: |
+          set -euo pipefail
+          cargo nextest run --release --locked --config-file .auxiliary/configuration/nextest.toml -P live --run-ignored=all -E "$ROSTER_ISOLATION" 2>&1 | tee isolation.log
+
+      - name: Upload isolation log
+        # The retained audit artifact for the lane: full run
+        # output for every matrix leg, regardless of outcome.
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: isolation-log-${{ matrix.platform }}
+          path: isolation.log
+
+      - name: Collect operation logs
+        # Same honest-red attribution as the gating legs: the
+        # lane's gc receipts die with the runner unless
+        # retained. Failure-only to bound storage.
+        if: failure()
+        run: |
+          mkdir -p op-log
+          if [ -d "${XDG_STATE_HOME:-$HOME/.local/state}/cistella/logs" ]; then
+            cp -r "${XDG_STATE_HOME:-$HOME/.local/state}/cistella/logs" op-log/logs
+          else
+            echo "no operation logs on this leg" > op-log/README
+          fi
+
+      - name: Upload operation logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: op-log-isolation-${{ matrix.platform }}
+          path: op-log
+          retention-days: 14
+
   diagnostic:
     # Filtered gating diagnostic: runs the manual `filter`
     # intersected with the roster exclusion under a DISTINCT
@@ -338,10 +450,11 @@ jobs:
         # selection is used.
         env:
           ROSTER_INCLUSION: ${{ needs.roster.outputs.inclusion }}
+          ROSTER_ISOLATION: ${{ needs.roster.outputs.isolation }}
           ROSTER_EXCLUSION: ${{ needs.roster.outputs.exclusion }}
         run: |
           set -euo pipefail
-          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
+          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_ISOLATION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
       - name: Enable systemd lingering
         run: sudo loginctl enable-linger "$USER"
 
@@ -420,10 +533,11 @@ jobs:
         # entries, overlap, union gaps, or ordinary-test removal.
         env:
           ROSTER_INCLUSION: ${{ needs.roster.outputs.inclusion }}
+          ROSTER_ISOLATION: ${{ needs.roster.outputs.isolation }}
           ROSTER_EXCLUSION: ${{ needs.roster.outputs.exclusion }}
         run: |
           set -euo pipefail
-          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
+          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_ISOLATION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
       - name: Enable systemd lingering
         run: sudo loginctl enable-linger "$USER"
 
@@ -553,10 +667,11 @@ jobs:
         # means at this tip before anything executes.
         env:
           ROSTER_INCLUSION: ${{ needs.roster.outputs.inclusion }}
+          ROSTER_ISOLATION: ${{ needs.roster.outputs.isolation }}
           ROSTER_EXCLUSION: ${{ needs.roster.outputs.exclusion }}
         run: |
           set -euo pipefail
-          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
+          python3 .auxiliary/configuration/cistella/roster-check.py .auxiliary/configuration/cistella/test-exclusions.toml "$ROSTER_INCLUSION" "$ROSTER_ISOLATION" "$ROSTER_EXCLUSION" --config-file .auxiliary/configuration/nextest.toml
 
       - name: Enable systemd lingering
         run: sudo loginctl enable-linger "$USER"
