@@ -111,23 +111,25 @@ fn quadlet_has_no_install_section_and_bounds_restarts() {
     let sess = test_session();
     let unit =
         generate_quadlet_unit(&sess, &[], &[], &[], None, false).unwrap();
-    // Units are conduct-managed and never enabled: an [Install]
-    // section is dead weight that turns any stray enablement
-    // into login-time resurrection of dead sessions.
+    // Units are conduct-managed and never enabled, while the
+    // Quadlet generator manufactures runtime wants from
+    // [Install] on every reload: any such section resurrects
+    // dead sessions at each login.
     assert!(
         !unit.contains("[Install]"),
         "no [Install] section, got {unit}"
     );
     assert!(!unit.contains("WantedBy="), "no WantedBy, got {unit}");
-    // A bad image or config must fail into the failed state,
+    // A bad image or config must fail loudly once (at most five
+    // starts per five minutes, then the failed state holds),
     // never pin the manager with unbounded restarts.
     assert!(
-        unit.contains("StartLimitIntervalSec="),
-        "restart interval bounded, got {unit}"
+        unit.contains("StartLimitIntervalSec=300"),
+        "restart interval pinned at 300s, got {unit}"
     );
     assert!(
-        unit.contains("StartLimitBurst="),
-        "restart burst bounded, got {unit}"
+        unit.contains("StartLimitBurst=5"),
+        "restart burst pinned at 5, got {unit}"
     );
 }
 

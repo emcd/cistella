@@ -244,12 +244,13 @@ pub fn generate_quadlet_unit(
     out.push_str("[Unit]\n");
     out.push_str(&format!("Description=Cistella session {}\n", session.id));
     out.push_str("After=network-online.target\n");
-    // Bound crash-looping at the unit: a bad image or config
-    // must fail into the failed state, never pin the manager
-    // with unbounded restarts. Healthy sessions never restart
-    // (clean stop exits 143, tolerated below), so five crashes
-    // in five minutes already means the seat needs attention,
-    // not another retry storm.
+    // Bound crash-looping at the unit: at most five starts per
+    // five-minute window, after which systemd holds the unit in
+    // the failed state instead of retrying. A bad image or
+    // config must fail loudly once, never pin the manager with
+    // an unbounded restart storm. Healthy sessions never
+    // restart (clean stop exits 143, tolerated below), so a
+    // tripped limiter already means the seat needs attention.
     out.push_str("StartLimitIntervalSec=300\nStartLimitBurst=5\n\n");
     out.push_str("[Container]\n");
     // Image stays raw (but %-escaped): Quadlet escapes it for ExecStart
@@ -353,11 +354,11 @@ pub fn generate_quadlet_unit(
     out.push_str("Exec=sleep infinity\n\n");
     out.push_str("[Service]\nRestart=on-failure\nSuccessExitStatus=143\n\n");
     // No [Install] section by design: cistella starts units
-    // directly and never enables them, so an Install section is
-    // dead weight that turns any stray enablement into
-    // login-time resurrection of dead sessions. A unit without
-    // installation config cannot be enabled; enablement
-    // attempts fail instead of silently arming a future flood.
+    // directly and never enables them, and the Quadlet
+    // generator manufactures runtime wants from [Install] on
+    // every reload — so any such section resurrects dead
+    // sessions at each login. A unit without installation
+    // config gives the generator nothing to materialize.
     Ok(out)
 }
 
@@ -651,11 +652,6 @@ pub(crate) fn remove_unit_file(
         return Ok(UnlinkOutcome { unlinked: false });
     }
     let service = format!("{container_name}.service");
-    // Drop any enablement symlink first: a stopped unit with a
-    // live wants-symlink resurrects at the next login. Best
-    // effort — the file unlink below is the load-bearing step —
-    // matching the reset-failed handling at the end.
-    let _ = systemctl_user().args(["disable", &service]).output();
     if let Some(dir) = quadlet_dir() {
         let path = dir.join(unit_name);
         if unlink_unit_file(&path)? {
