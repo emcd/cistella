@@ -100,17 +100,43 @@ pub fn unquote_systemd(value: &str) -> String {
     out
 }
 
+/// Whether an image reference is fully qualified: its first
+/// path component names a registry (contains `.` or `:`) or is
+/// `localhost`. Short names depend on unqualified-search
+/// configuration that varies by seat and silently change
+/// meaning; the generated unit must pin exactly what conduct
+/// resolved, so short names are refused at conduct time rather
+/// than failing as unresolvable ExecStarts after a reboot.
+#[must_use]
+pub fn is_fully_qualified_image(image: &str) -> bool {
+    match image.split_once('/') {
+        Some((host, _)) => {
+            host == "localhost" || host.contains('.') || host.contains(':')
+        },
+        None => false,
+    }
+}
+
 /// Resolves an image tag or digest to the digest recorded in `cistella.image`.
 ///
 /// A reference already containing `@` is used as-is when present locally;
 /// a tag is resolved via `podman image inspect`. Nothing is pulled: a tag
 /// that does not resolve locally is a typed refusal naming the image.
+/// Short (unqualified) names are refused before any backend call:
+/// they resolve against seat-varying search configuration, so
+/// accepting one bakes an ambiguous reference into the unit.
 ///
 /// # Errors
 ///
 /// Returns `CistellaError::Runtime` when the image is not present locally.
 pub fn resolve_image_digest(image: &str) -> Result<String> {
     ensure_no_injection(image, "image")?;
+    if !is_fully_qualified_image(image) {
+        return Err(CistellaError::Runtime(format!(
+            "image {image} is not fully qualified: use a localhost/ or \
+             registry-qualified reference"
+        )));
+    }
     let exists = Command::new("podman")
         .args(["image", "exists", image])
         .output()
@@ -217,7 +243,14 @@ pub fn generate_quadlet_unit(
     let mut out = String::new();
     out.push_str("[Unit]\n");
     out.push_str(&format!("Description=Cistella session {}\n", session.id));
-    out.push_str("After=network-online.target\n\n");
+    out.push_str("After=network-online.target\n");
+    // Bound crash-looping at the unit: a bad image or config
+    // must fail into the failed state, never pin the manager
+    // with unbounded restarts. Healthy sessions never restart
+    // (clean stop exits 143, tolerated below), so five crashes
+    // in five minutes already means the seat needs attention,
+    // not another retry storm.
+    out.push_str("StartLimitIntervalSec=300\nStartLimitBurst=5\n\n");
     out.push_str("[Container]\n");
     // Image stays raw (but %-escaped): Quadlet escapes it for ExecStart
     // itself and a quoted Image fails with `invalid reference format`
@@ -319,7 +352,12 @@ pub fn generate_quadlet_unit(
     }
     out.push_str("Exec=sleep infinity\n\n");
     out.push_str("[Service]\nRestart=on-failure\nSuccessExitStatus=143\n\n");
-    out.push_str("[Install]\nWantedBy=default.target\n");
+    // No [Install] section by design: cistella starts units
+    // directly and never enables them, so an Install section is
+    // dead weight that turns any stray enablement into
+    // login-time resurrection of dead sessions. A unit without
+    // installation config cannot be enabled; enablement
+    // attempts fail instead of silently arming a future flood.
     Ok(out)
 }
 
@@ -613,6 +651,11 @@ pub(crate) fn remove_unit_file(
         return Ok(UnlinkOutcome { unlinked: false });
     }
     let service = format!("{container_name}.service");
+    // Drop any enablement symlink first: a stopped unit with a
+    // live wants-symlink resurrects at the next login. Best
+    // effort — the file unlink below is the load-bearing step —
+    // matching the reset-failed handling at the end.
+    let _ = systemctl_user().args(["disable", &service]).output();
     if let Some(dir) = quadlet_dir() {
         let path = dir.join(unit_name);
         if unlink_unit_file(&path)? {

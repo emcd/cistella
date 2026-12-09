@@ -2,7 +2,8 @@
 
 use cistella::registry::{SessionRecord, resolve_exact};
 use cistella::runtime::{
-    generate_quadlet_unit, quote_systemd, unquote_systemd,
+    generate_quadlet_unit, is_fully_qualified_image, quote_systemd,
+    resolve_image_digest, unquote_systemd,
 };
 use cistella::session::{
     MINTED_ID_LEN, Session, command_label, mint_session_id, parse_cli_label,
@@ -103,6 +104,50 @@ fn quadlet_runs_container_under_init() {
         container.lines().any(|l| l == "RunInit=true"),
         "RunInit=true missing from [Container], got {unit}"
     );
+}
+
+#[test]
+fn quadlet_has_no_install_section_and_bounds_restarts() {
+    let sess = test_session();
+    let unit =
+        generate_quadlet_unit(&sess, &[], &[], &[], None, false).unwrap();
+    // Units are conduct-managed and never enabled: an [Install]
+    // section is dead weight that turns any stray enablement
+    // into login-time resurrection of dead sessions.
+    assert!(
+        !unit.contains("[Install]"),
+        "no [Install] section, got {unit}"
+    );
+    assert!(!unit.contains("WantedBy="), "no WantedBy, got {unit}");
+    // A bad image or config must fail into the failed state,
+    // never pin the manager with unbounded restarts.
+    assert!(
+        unit.contains("StartLimitIntervalSec="),
+        "restart interval bounded, got {unit}"
+    );
+    assert!(
+        unit.contains("StartLimitBurst="),
+        "restart burst bounded, got {unit}"
+    );
+}
+
+#[test]
+fn image_names_must_be_fully_qualified() {
+    assert!(is_fully_qualified_image(
+        "localhost/cistella/opencode:example"
+    ));
+    assert!(is_fully_qualified_image(
+        "localhost/cistella/opencode@sha256:abc"
+    ));
+    assert!(is_fully_qualified_image("quay.io/org/image:tag"));
+    assert!(is_fully_qualified_image("registry.example:5000/org/image"));
+    assert!(!is_fully_qualified_image("cistella/opencode:local"));
+    assert!(!is_fully_qualified_image("opencode:example"));
+    assert!(!is_fully_qualified_image("opencode"));
+    assert!(!is_fully_qualified_image(""));
+    // Short names are refused before any backend call, so this
+    // pin holds on seats without podman or systemd.
+    assert!(resolve_image_digest("cistella/opencode:local").is_err());
 }
 
 #[test]

@@ -33,7 +33,7 @@ The driver SHALL manage one disposable container per session with labels `cistel
 
 ### Requirement: Quadlet supervision
 
-The driver SHALL use Quadlet systemd user units for long-lived supervision, not `podman generate systemd`. Units are `cistella-<id>.container` (no harness in name), `UserNS=keep-id`, `RunInit=true` (podman's minimal init as PID 1: SIGTERM forwarded to the sleep process, zombies reaped), `Tmpfs=<canonical container-home>`, `SuccessExitStatus=143`.
+The driver SHALL use Quadlet systemd user units for long-lived supervision, not `podman generate systemd`. Units are `cistella-<id>.container` (no harness in name), `UserNS=keep-id`, `RunInit=true` (podman's minimal init as PID 1: SIGTERM forwarded to the sleep process, zombies reaped), `Tmpfs=<canonical container-home>`, `SuccessExitStatus=143`. Generated units SHALL carry no `[Install]` section and no `WantedBy=`: sessions are conduct-managed and units are never enabled, so installation config would turn any stray enablement into login-time resurrection of dead sessions. Units SHALL bound restarts with `StartLimitIntervalSec`/`StartLimitBurst` so one bad image or config fails into the failed state instead of pinning the user manager with unbounded restarts. Teardown SHALL also drop any enablement symlink (`disable`) before unlinking the unit file, so previously enabled units cannot resurrect either. Image references SHALL be fully qualified (`localhost/` or registry-qualified first component); short names resolve against seat-varying search configuration and are refused at conduct time with a typed error naming the image.
 
 #### Scenario: Tmpfs derives from the renamed key
 - **WHEN** a profile sets `container-home = "/home/other"`
