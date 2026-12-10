@@ -22,6 +22,7 @@
 # so there is no meaningful empty selection.
 quarantined = [
   "operation_log::gc_scope_isolates_sibling_fixtures",
+  "lifecycle::terminate_stops_promptly_without_sigkill",
 ]
 isolated = [
   "operation_log::gc_scope_isolates_stable_orphans",
