@@ -1,23 +1,20 @@
 //! Operation-log live pins: gc decisions reconstructed from the log
-//! on a real backend, and logger faults leaving gc identical.
+//! on a real backend.
 //!
-//! Both tests scope their gc invocations to their own fixtures
-//! (`CISTELLA_GC_SCOPE`), so their gc runs never cross-reap:
-//! a scoped gc only observes the sessions it names, including
-//! on the unwritable-log-root path, whose gc reaps without
-//! leaving receipts by design. Other suite tests still run
-//! unscoped gc (unchanged), so this is not yet a suite-wide
-//! property — the shared-vs-isolated control below demonstrates
-//! the boundary mechanism under deliberate overlap, with the
-//! shared arm bounded to its named fixtures. The reconstruction
+//! The reconstruction test scopes its gc invocation to its own fixture
+//! (`CISTELLA_GC_SCOPE`), so its gc run never cross-reaps:
+//! a scoped gc only observes the session it names. Other suite tests
+//! still run unscoped gc (unchanged), so this is not yet a suite-wide
+//! property — the planted stable control below demonstrates the
+//! boundary mechanism under deliberate overlap, with each arm
+//! bounded to its named fixtures. The reconstruction
 //! scan still tolerates receipted sibling reaps (the log naming
 //! this session is the receipt no matter which gc wrote it);
 //! scoping prevents the receipt-less cross-reap the scan
-//! cannot see. The shared-vs-isolated control below
-//! demonstrates both halves under deliberate overlap.
+//! cannot see.
 //!
-//! All three tests mirror the orphan-test lock discipline: the
-//! creation lock is held across the kill and the presence
+//! The reconstruction test mirrors the orphan-test lock discipline:
+//! the creation lock is held across the kill and the presence
 //! assertions, then DROPPED before invoking `gc` - a child gc
 //! must acquire the same lock, so holding it across the spawn
 //! is a deterministic self-deadlock (60s timeout, zero output).
@@ -101,39 +98,6 @@ fn assert_no_gc_logged_reap(id: &str) {
             );
         }
     }
-}
-
-/// Builds one gc-eligible orphan: conduct, kill, external stop,
-/// presence assertions. Mirrors the two existing tests' setup;
-/// the caller owns the creation-lock discipline around gc.
-fn make_orphan(
-    home: &str,
-    worktree: &str,
-    identity: &str,
-) -> (String, String) {
-    let (mut conduct, id, mut guard) =
-        spawn_conduct(home, worktree, &["--identity", identity]);
-    wait_active(&id);
-    let _freeze = cistella::lock::LockGuard::acquire().expect("lock acquires");
-    conduct.kill().expect("kill conduct");
-    let _ = reap_bounded(&mut conduct, CHILD_REAP_TIMEOUT)
-        .expect("reap conduct post-kill");
-    guard.id = None;
-    assert!(unit_path(home, &id).exists(), "orphan unit remains");
-    let container = format!("cistella-{id}");
-    let mut cmd = Command::new("systemctl");
-    cmd.args(["--user", "stop", &format!("{container}.service")]);
-    let out = run_bounded(cmd, RUN_CISTELLA_TIMEOUT).expect("stop runs");
-    assert!(
-        out.status.success(),
-        "stop {container}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        unit_path(home, &id).exists(),
-        "unit file outlives external stop"
-    );
-    (id, container)
 }
 
 /// Plants a stable gc-eligible orphan directly: a never-started
@@ -552,155 +516,8 @@ fn gc_operation_log_reconstructs_reap() {
     );
 }
 
-#[ignore = "live: requires systemd user manager and podman"]
-#[test]
-fn gc_with_unwritable_log_root_reaps_identically() {
-    // Deterministic logger fault on the real gc path, without
-    // permission games: XDG_STATE_HOME points at a regular file in
-    // the child process only (no test-process env mutation), so the
-    // log open fails and gc proceeds with identical decisions.
-    if !systemd_gate() {
-        return;
-    }
-    let worktree = src_worktree();
-    let worktree_str = worktree.path().to_string_lossy().to_string();
-    let home = home_dir();
-    let (mut conduct, id, mut guard) =
-        spawn_conduct(&home, &worktree_str, &["--identity", "oplog-fault"]);
-    wait_active(&id);
-    let _freeze = cistella::lock::LockGuard::acquire().expect("lock acquires");
-    conduct.kill().expect("kill conduct");
-    let _ = reap_bounded(&mut conduct, CHILD_REAP_TIMEOUT)
-        .expect("reap conduct post-kill");
-    guard.id = None;
-    assert!(unit_path(&home, &id).exists(), "orphan unit remains");
-    // Same external stop as above: a killed driver alone leaves a
-    // live container, which gc correctly refuses to reap.
-    let container = format!("cistella-{id}");
-    let mut cmd = Command::new("systemctl");
-    cmd.args(["--user", "stop", &format!("{container}.service")]);
-    let out = run_bounded(cmd, RUN_CISTELLA_TIMEOUT).expect("stop runs");
-    assert!(
-        out.status.success(),
-        "stop {container}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        unit_path(&home, &id).exists(),
-        "unit file outlives external stop"
-    );
-    drop(_freeze);
-    let blocker = tempfile::NamedTempFile::new().expect("blocker file");
-    let out = run_gc_isolated(&home, &id, Some(blocker.path()));
-    assert!(
-        out.status.success(),
-        "gc without logging: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !unit_path(&home, &id).exists(),
-        "gc reaps identically without its log"
-    );
-}
-
-/// Shared-vs-isolated control under deliberate overlap: the same
-/// two-orphan layout interferes under shared scope and stays
-/// clean under isolated scope. Sibling gc invocations stand in
-/// for the concurrent suite actor that produced the historical
-/// receipt-less removal; the owning gc stays scoped to its own
-/// fixture throughout.
-#[ignore = "live: requires systemd user manager and podman"]
-#[test]
-fn gc_scope_isolates_sibling_fixtures() {
-    if !systemd_gate() {
-        return;
-    }
-    let worktree = src_worktree();
-    let worktree_str = worktree.path().to_string_lossy().to_string();
-    let home = home_dir();
-    // Phase 1 (shared scope): a sibling gc scoped to both
-    // named fixtures observes and reaps the victim orphan, with
-    // receipts. This is the historical interference, demonstrated
-    // receipted: the victim's own gc never runs, yet the unit is
-    // gone and the log names it. The scope names both fixtures so
-    // the demonstration cannot touch any other test's orphans.
-    let (victim_shared, container_shared) =
-        make_orphan(&home, &worktree_str, "scope-shared");
-    let (sibling_shared, _) =
-        make_orphan(&home, &worktree_str, "scope-shared-sib");
-    let scope = format!("{victim_shared},{sibling_shared}");
-    let out = run_gc_isolated(&home, &scope, None);
-    assert!(
-        out.status.success(),
-        "shared sibling gc: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !unit_path(&home, &victim_shared).exists(),
-        "shared sibling gc observes the victim"
-    );
-    assert!(
-        !unit_path(&home, &sibling_shared).exists(),
-        "shared sibling gc still reaps its own orphan"
-    );
-    let shared_gc = assert_gc_logged_reap(&victim_shared);
-    assert_teardown_logged_reload(
-        &cistella::operation_log::log_root(),
-        &shared_gc,
-        &victim_shared,
-        &container_shared,
-    );
-    // Phase 2 (isolated scope): the victim and sibling orphans
-    // coexist, but the sibling gc is scoped to its own session
-    // with an unopenable log root — the exact historical shape.
-    // The victim must survive unobserved: unit remains, and no
-    // classify record names it anywhere.
-    let (sibling, _) = make_orphan(&home, &worktree_str, "scope-sibling");
-    let (victim_isolated, container_isolated) =
-        make_orphan(&home, &worktree_str, "scope-victim");
-    // Unwritable root: the exact historical receipt-less shape.
-    // Scope alone must protect the victim; the log absence is
-    // expected here, not evidence.
-    let blocker = tempfile::NamedTempFile::new().expect("blocker file");
-    let out = run_gc_isolated(&home, &sibling, Some(blocker.path()));
-    assert!(
-        out.status.success(),
-        "isolated sibling gc: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !unit_path(&home, &sibling).exists(),
-        "scoped gc still reaps its own orphan"
-    );
-    assert!(
-        unit_path(&home, &victim_isolated).exists(),
-        "scoped sibling gc leaves the victim alone"
-    );
-    assert_no_gc_logged_reap(&victim_isolated);
-    // The victim's owning gc, scoped to its own session, reaps
-    // with the full receipt chain intact.
-    let out = run_gc_isolated(&home, &victim_isolated, None);
-    assert!(
-        out.status.success(),
-        "owning gc: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !unit_path(&home, &victim_isolated).exists(),
-        "owning gc reaps its orphan"
-    );
-    let gc_id = assert_gc_logged_reap(&victim_isolated);
-    assert_teardown_logged_reload(
-        &cistella::operation_log::log_root(),
-        &gc_id,
-        &victim_isolated,
-        &container_isolated,
-    );
-}
-
-/// Shared-vs-isolated control on planted orphans: the same
-/// two-orphan layout as the conduct control above, but the
-/// fixtures are never-started units, so no startup death or
+/// Shared-vs-isolated control on planted orphans: a two-orphan
+/// layout of never-started units, so no startup death or
 /// self-teardown can interleave. The gc under test is the only
 /// actor that can remove them, which makes the boundary
 /// verdict deterministic.

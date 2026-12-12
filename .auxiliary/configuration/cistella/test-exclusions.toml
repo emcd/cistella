@@ -21,7 +21,6 @@
 # never a silent skip — exclusivity is a property of the lane,
 # so there is no meaningful empty selection.
 quarantined = [
-  "operation_log::gc_scope_isolates_sibling_fixtures",
   "lifecycle::stop_returns_promptly_and_converges_teardown",
 ]
 isolated = [
